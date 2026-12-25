@@ -18,7 +18,7 @@ use zbus::Connection;
 use zbus::connection::Builder;
 
 use leyen_ipc::{OBJECT_PATH, RuntimeReadiness};
-use leyen_model::library::flatten_games;
+use leyen_model::library::iter_games;
 
 use manager::{DepJobs, Manager};
 #[cfg(test)]
@@ -39,9 +39,8 @@ pub(crate) type LibraryIdCache = Arc<tokio::sync::RwLock<Option<HashMap<String, 
 pub(crate) fn library_id_map(
     items: &[leyen_model::models::LibraryItem],
 ) -> HashMap<String, String> {
-    flatten_games(items)
-        .into_iter()
-        .map(|g| (g.id, g.leyen_id))
+    iter_games(items)
+        .map(|g| (g.id.clone(), g.leyen_id.clone()))
         .collect()
 }
 

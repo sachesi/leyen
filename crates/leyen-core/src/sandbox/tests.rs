@@ -678,3 +678,37 @@ fn validate_prefix_path_rejects_empty_relative_parent_protected_and_symlinks() {
     let via_link = link.join("nested");
     assert!(super::validate_prefix_path(&via_link.to_string_lossy()).is_err());
 }
+
+#[test]
+fn bench_validate_prefix_and_shares() {
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let folders: Vec<SandboxFolder> = (0..5)
+        .map(|i| {
+            let dir = temp.path().join(format!("share-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            folder(&dir, i % 2 == 0)
+        })
+        .collect();
+    let prefix = temp.path().join("prefixes/game-a");
+    let prefix_str = prefix.to_string_lossy().into_owned();
+
+    let t0 = Instant::now();
+    for _ in 0..500 {
+        let _ = super::validate_prefix_path(&prefix_str).unwrap();
+    }
+    let validate_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    for _ in 0..100 {
+        let (shares, refused) = shares_from(&folders);
+        assert_eq!(shares.len(), 5);
+        assert!(refused.is_empty());
+    }
+    let shares_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "BENCH_LEYEN_SANDBOX: validate_prefix_500={validate_ms:.3}ms shares_from_100x5={shares_ms:.3}ms"
+    );
+}

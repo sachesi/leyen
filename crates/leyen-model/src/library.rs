@@ -69,15 +69,15 @@ pub fn serialize_library(items: &[LibraryItem]) -> Result<String, LibraryError> 
     .map_err(LibraryError::Serialize)
 }
 
+pub fn iter_games(items: &[LibraryItem]) -> impl Iterator<Item = &Game> {
+    items.iter().flat_map(|item| match item {
+        LibraryItem::Game(game) => std::slice::from_ref(game),
+        LibraryItem::Group(group) => &group.games,
+    })
+}
+
 pub fn flatten_games(items: &[LibraryItem]) -> Vec<Game> {
-    items
-        .iter()
-        .flat_map(|item| match item {
-            LibraryItem::Game(game) => std::slice::from_ref(game),
-            LibraryItem::Group(group) => &group.games,
-        })
-        .cloned()
-        .collect()
+    iter_games(items).cloned().collect()
 }
 
 pub fn find_game_mut<'a>(items: &'a mut [LibraryItem], game_id: &str) -> Option<&'a mut Game> {
@@ -253,10 +253,7 @@ pub fn remove_group(items: &mut Vec<LibraryItem>, group_id: &str) -> Option<Game
 }
 
 pub fn generate_unique_leyen_id(items: &[LibraryItem]) -> String {
-    let existing_ids: HashSet<String> = flatten_games(items)
-        .into_iter()
-        .map(|g| g.leyen_id)
-        .collect();
+    let existing_ids: HashSet<&str> = iter_games(items).map(|g| g.leyen_id.as_str()).collect();
 
     for _ in 0..100 {
         let id = format!(
@@ -265,7 +262,7 @@ pub fn generate_unique_leyen_id(items: &[LibraryItem]) -> String {
             fastrand::u32(1..10u32.pow(LEYEN_ID_DIGITS as u32)),
             width = LEYEN_ID_DIGITS
         );
-        if !existing_ids.contains(&id) {
+        if !existing_ids.contains(id.as_str()) {
             return id;
         }
     }
@@ -273,7 +270,7 @@ pub fn generate_unique_leyen_id(items: &[LibraryItem]) -> String {
     // Sequential fallback if random attempts exhausted
     for n in 1..10u32.pow(LEYEN_ID_DIGITS as u32) {
         let id = format!("{}{:0width$}", LEYEN_ID_PREFIX, n, width = LEYEN_ID_DIGITS);
-        if !existing_ids.contains(&id) {
+        if !existing_ids.contains(id.as_str()) {
             return id;
         }
     }
@@ -282,7 +279,7 @@ pub fn generate_unique_leyen_id(items: &[LibraryItem]) -> String {
     let mut n = 10u32.pow(LEYEN_ID_DIGITS as u32);
     loop {
         let id = format!("{}{}", LEYEN_ID_PREFIX, n);
-        if !existing_ids.contains(&id) {
+        if !existing_ids.contains(id.as_str()) {
             return id;
         }
         n += 1;

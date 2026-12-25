@@ -15,10 +15,11 @@ use tokio::process::Command as AsyncCommand;
 use crate::deps::DepError;
 use crate::runtime::umu::{get_umu_run_path, get_winetricks_path};
 
+use super::registry::write_dll_overrides;
 use super::runner::{
     COMMAND_TIMEOUT_SECS, configure_umu_command_async, run_umu_command, stderr_tail,
 };
-use super::snapshot::{forget_winetricks_verb, winetricks_logged, write_dll_overrides};
+use super::snapshot::{forget_winetricks_verb, winetricks_logged};
 
 /// Files currently being downloaded/verified in the shared dependency cache.
 /// `get_deps_cache_dir()` is one global directory across all prefixes, so two

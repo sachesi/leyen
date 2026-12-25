@@ -204,15 +204,18 @@ fn shortcut_sections_place_preferences_in_general_and_scope_search() {
         !empty_sections
             .iter()
             .flat_map(|s| &s.shortcuts)
-            .any(|(label, _)| label == "Search Games")
+            .any(|(label, _)| label == "Search Games" || label == "Clear Search")
     );
 
     window.send(Message::Loaded(Ok(shelf()), Vec::new()));
     let loaded_sections = window.with(Leyen::shortcut_sections);
-    assert!(
-        loaded_sections.iter().any(|s| s.title == "Library"
-            && s.shortcuts.iter().any(|(label, _)| label == "Search Games"))
-    );
+    assert!(loaded_sections.iter().any(|s| {
+        s.title == "Library"
+            && s.shortcuts.iter().any(|(label, _)| label == "Search Games")
+            && s.shortcuts
+                .iter()
+                .any(|(label, keys)| label == "Clear Search" && keys == &["Escape"])
+    }));
 
     let form = GameForm::adding(
         GlobalSettings::default(),
@@ -232,8 +235,48 @@ fn shortcut_sections_place_preferences_in_general_and_scope_search() {
         !form_sections
             .iter()
             .flat_map(|s| &s.shortcuts)
-            .any(|(label, _)| label == "Search Games")
+            .any(|(label, _)| label == "Search Games" || label == "Clear Search")
     );
+}
+
+#[test]
+fn description_and_toast_punctuation_follow_hig() {
+    for id in [
+        "empty-library-description",
+        "no-results-library",
+        "empty-group-description",
+        "no-results-dependencies",
+        "no-logs-description",
+        "no-running-games-description",
+    ] {
+        let text = tr!(id);
+        assert!(
+            text.ends_with('.'),
+            "empty-state description {id} must end with a period: {text:?}"
+        );
+    }
+    for id in [
+        "extra-folders-description",
+        "game-section-description",
+        "game-sandbox-description",
+        "group-defaults-description",
+        "preferences-tools-description",
+        "new-game-defaults-description",
+        "default-sandbox-description",
+        "log-verbosity-description",
+        "dep-cancelled",
+        "dep-already-installed",
+        "dep-removed-from-tracking",
+        "systemd-required-launch",
+        "prefix-program-running",
+        "sandbox-pidns-failed",
+    ] {
+        let text = tr!(id);
+        assert!(
+            !text.ends_with('.'),
+            "subtitle, section description, or single-sentence toast {id} must not end with a period: {text:?}"
+        );
+    }
 }
 
 #[test]

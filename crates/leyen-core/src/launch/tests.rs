@@ -1,11 +1,12 @@
+use std::io;
 use std::time::Duration;
 
 use super::{
     LaunchClaim, MAX_OUTPUT_LINE, PidUniverse, PrefixOccupant, ProcInfo, Process, ProcessKind,
     RunningGameSession, active_from_exit_code, cgroup_within, claim_session_finalize,
     current_epoch_seconds, for_each_output_line, in_scope, mark_session_finalized, occupant,
-    process_kind, run_sessions_monitor_loop, session_finalize_done, session_game_pids,
-    session_is_live, signal_pid_in_cgroups,
+    process_kind, read_bounded_utf8, run_sessions_monitor_loop, session_finalize_done,
+    session_game_pids, session_is_live, signal_pid_in_cgroups,
 };
 
 #[test]
@@ -332,4 +333,39 @@ async fn sessions_monitor_parks_with_zero_idle_wakeups() {
     assert_eq!(release_calls.load(Ordering::SeqCst), 3);
 
     handle.abort();
+}
+
+#[test]
+fn bounded_utf8_read_accepts_up_to_limit_and_rejects_oversized_input() {
+    assert_eq!(
+        read_bounded_utf8(b"/user.slice/app.scope\n".as_slice(), 22),
+        Some("/user.slice/app.scope\n".to_string())
+    );
+    assert_eq!(
+        read_bounded_utf8(b"abcdef".as_slice(), 6),
+        Some("abcdef".to_string())
+    );
+    assert_eq!(read_bounded_utf8(b"abcdefg".as_slice(), 6), None);
+    assert_eq!(read_bounded_utf8([0xff, 0xfe].as_slice(), 16), None);
+
+    struct CountingReader {
+        remaining: usize,
+        read_total: usize,
+    }
+    impl io::Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(b'a');
+            self.remaining -= n;
+            self.read_total += n;
+            Ok(n)
+        }
+    }
+
+    let mut huge = CountingReader {
+        remaining: 1024 * 1024,
+        read_total: 0,
+    };
+    assert_eq!(read_bounded_utf8(&mut huge, 64), None);
+    assert_eq!(huge.read_total, 65);
 }

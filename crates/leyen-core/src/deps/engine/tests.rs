@@ -1,7 +1,7 @@
 use super::{
-    FileFingerprint, PrefixSnapshot, diff_snapshots, dll_overrides, forget_winetricks_verb,
-    overrides_to_remove, remove_created_files, stderr_tail, uninstall_entries, verbs_to_forget,
-    windows_command, winetricks_known_dll_overrides,
+    FileFingerprint, PrefixSnapshot, collect_bounded_stderr, diff_snapshots, dll_overrides,
+    forget_winetricks_verb, overrides_to_remove, remove_created_files, stderr_tail,
+    uninstall_entries, verbs_to_forget, windows_command, winetricks_known_dll_overrides,
 };
 use leyen_model::deps::{InstalledDependency, PrefixDependencyState};
 use std::collections::BTreeMap;
@@ -216,4 +216,24 @@ fn a_tracked_file_behind_a_linked_folder_is_not_removed() {
 
     remove_created_files(prefix_str, &["drive_c/own.dll".to_string()]).unwrap();
     assert!(!prefix.join("drive_c/own.dll").exists());
+}
+
+#[tokio::test]
+async fn bounded_stderr_collector_caps_memory_and_preserves_tail() {
+    let mut input = Vec::new();
+    for i in 1..=200 {
+        input.extend_from_slice(format!("line {i}\n").as_bytes());
+    }
+    input.extend(std::iter::repeat_n(b'x', 16 * 1024));
+    input.push(b'\n');
+
+    let collected = collect_bounded_stderr(input.as_slice(), None).await;
+    assert!(collected.len() <= 10 * (4 * 1024 + 1));
+
+    let tail = stderr_tail(&collected);
+    let lines: Vec<&str> = tail.lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines[0], "line 192");
+    assert_eq!(lines[8], "line 200");
+    assert_eq!(lines[9].len(), 4 * 1024);
 }

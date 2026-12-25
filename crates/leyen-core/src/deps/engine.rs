@@ -38,6 +38,8 @@ use snapshot::{
 pub use steps::{DepStep, DepStepAction, StepChanges, VerifyAction, execute_dep_step};
 
 #[cfg(test)]
+use runner::collect_bounded_stderr;
+#[cfg(test)]
 use snapshot::{
     FileFingerprint, PrefixSnapshot, dll_overrides, uninstall_entries, windows_command,
     winetricks_known_dll_overrides,

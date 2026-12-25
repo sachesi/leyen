@@ -452,3 +452,160 @@ fn background_daemon_signals_do_not_trigger_idle_redraws() {
         }))
     );
 }
+
+#[test]
+fn adaptive_window_renders_narrow_and_wide_layouts_and_logs_cleanly() {
+    let mut window = AppDriver::with_size(
+        MAIN_WINDOW_MIN_SIZE.0 as f32,
+        MAIN_WINDOW_SIZE.1 as f32,
+        Leyen::idle,
+    );
+    window.send(Message::Loaded(Ok(shelf()), vec![running("a")]));
+    assert!(window.shows("Alpha"));
+    assert!(window.shows("Valve"));
+
+    // Narrow 360x640 game form hides Cancel in the header.
+    let settings = GlobalSettings {
+        default_prefix_path: "/prefixes/default".to_string(),
+        available_proton_versions: vec!["Default".to_string()],
+        ..GlobalSettings::default()
+    };
+    let form = GameForm::adding(settings, None, Vec::new(), "ly-9999".to_string(), false);
+    window.send(Message::Opened(Ok(Box::new(Screen::Game(Box::new(form))))));
+    assert!(window.shows("Add Game"));
+    assert!(!window.shows("Cancel"));
+
+    // Maximum main-window size adapts cleanly without horizontal overflow.
+    window.resize(MAIN_WINDOW_MAX_SIZE.0 as f32, MAIN_WINDOW_MAX_SIZE.1 as f32);
+    assert!(window.shows("Add Game"));
+    assert!(!window.shows("Cancel"));
+    window.press("Back");
+    assert!(window.shows("Alpha"));
+
+    // Logs secondary window shows pinned filter in both empty and populated states.
+    window.send(Message::ShowLogs(None));
+    assert_eq!(window.window_count(), 2);
+    assert!(window.shows("No Logs"));
+    window.send(Message::Log(Log::Pulled {
+        full: true,
+        next: 2,
+        entries: vec![
+            leyen_ipc::LogEntry {
+                timestamp: "2026-12-11T16:40:31Z".to_string(),
+                game_id: String::new(),
+                line: "[INFO] daemon ready".to_string(),
+            },
+            leyen_ipc::LogEntry {
+                timestamp: "2026-12-11T16:40:32Z".to_string(),
+                game_id: "a".to_string(),
+                line: "[Alpha:stdout] frame 1".to_string(),
+            },
+        ],
+    }));
+    assert!(window.shows("[16:40:31] [INFO] daemon ready"));
+    assert!(window.shows("[16:40:32] [Alpha:stdout] frame 1"));
+}
+
+#[test]
+fn main_window_bounds_cap_size_and_keep_default_within_limits() {
+    assert_eq!(MAIN_WINDOW_MAX_SIZE, (529, 894));
+    assert!(MAIN_WINDOW_MIN_SIZE.0 <= MAIN_WINDOW_SIZE.0);
+    assert!(MAIN_WINDOW_SIZE.0 <= MAIN_WINDOW_MAX_SIZE.0);
+    assert!(MAIN_WINDOW_MIN_SIZE.1 <= MAIN_WINDOW_SIZE.1);
+    assert!(MAIN_WINDOW_SIZE.1 <= MAIN_WINDOW_MAX_SIZE.1);
+}
+
+#[test]
+fn file_picker_and_extra_folders_update_game_form_and_preferences() {
+    let mut window = window(Vec::new());
+    let settings = GlobalSettings {
+        default_prefix_path: "/prefixes/default".to_string(),
+        available_proton_versions: vec!["Default".to_string()],
+        ..GlobalSettings::default()
+    };
+    let form = GameForm::adding(
+        settings.clone(),
+        None,
+        Vec::new(),
+        "ly-7777".to_string(),
+        false,
+    );
+    window.send(Message::Opened(Ok(Box::new(Screen::Game(Box::new(form))))));
+
+    window.send(Message::Chosen(
+        Field::Executable,
+        Ok(Some("/games/demo/game.exe".to_string())),
+    ));
+    window.send(Message::Chosen(
+        Field::GameFolder,
+        Ok(Some("/games/demo".to_string())),
+    ));
+    assert_eq!(
+        window.value_of("Executable").as_deref(),
+        Some("/games/demo/game.exe")
+    );
+    assert_eq!(
+        window.value_of("Game Folder").as_deref(),
+        Some("/games/demo")
+    );
+
+    window.press("Extra Folders");
+    window.send(Message::Chosen(
+        Field::SharedFolder,
+        Ok(Some("/games/mods".to_string())),
+    ));
+    assert!(window.shows("1 folder shared"));
+    assert!(window.shows("/games/mods"));
+    assert!(window.shows("Read-only"));
+
+    window.press_as(Role::Switch, "Writable");
+    assert!(window.shows("Writable"));
+
+    window.press("Stop sharing this folder");
+    assert!(!window.shows("/games/mods"));
+    assert!(!window.shows("1 folder shared"));
+
+    // File chooser failure leaves existing form fields intact.
+    window.send(Message::Chosen(
+        Field::Executable,
+        Err(WindowError::FileChooserUnavailable),
+    ));
+    assert_eq!(
+        window.value_of("Executable").as_deref(),
+        Some("/games/demo/game.exe")
+    );
+
+    // Preferences routes chosen prefix and extra folders to GlobalSettings.
+    window.send(Message::PreferencesOpened(Box::new(Preferences::new(
+        settings, false,
+    ))));
+    window.send(Message::Chosen(
+        Field::Prefix,
+        Ok(Some("/prefixes/custom".to_string())),
+    ));
+    assert_eq!(
+        window.value_of("Default Prefix Path").as_deref(),
+        Some("/prefixes/custom")
+    );
+    window.press("Sandbox");
+    window.press("Extra Folders");
+    window.send(Message::Chosen(
+        Field::SharedFolder,
+        Ok(Some("/shared/mods".to_string())),
+    ));
+    assert!(window.shows("/shared/mods"));
+    assert!(window.shows("Read-only"));
+    window.press_as(Role::Switch, "Writable");
+    assert!(window.shows("Writable"));
+    assert_eq!(
+        window.with(|app| {
+            app.preferences
+                .as_ref()
+                .map(|prefs| prefs.settings().global_sandbox_folders)
+        }),
+        Some(vec![leyen_model::models::SandboxFolder {
+            path: "/shared/mods".to_string(),
+            writable: true,
+        }])
+    );
+}

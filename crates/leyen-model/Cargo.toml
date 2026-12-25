@@ -17,6 +17,7 @@ uuid.workspace = true
 fastrand.workspace = true
 meridian-i18n.workspace = true
 log.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 fluent-syntax.workspace = true

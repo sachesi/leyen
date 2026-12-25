@@ -52,6 +52,15 @@ pub(crate) struct DepJob {
     install: bool,
 }
 
+struct DepJobSpec {
+    job_id: String,
+    prefix: String,
+    dep_id: String,
+    proton_path: String,
+    cancel: Arc<AtomicBool>,
+    install: bool,
+}
+
 pub(crate) type DepJobs = Arc<Mutex<HashMap<String, DepJob>>>;
 
 #[derive(Clone)]
@@ -163,32 +172,29 @@ impl Manager {
         }
         self.spawn_dep_job(
             conn,
-            job_id.clone(),
-            prefix,
-            dep_id,
-            proton_path,
-            cancel,
-            install,
+            DepJobSpec {
+                job_id: job_id.clone(),
+                prefix: prefix.to_string(),
+                dep_id: dep_id.to_string(),
+                proton_path: proton_path.to_string(),
+                cancel,
+                install,
+            },
         );
         Ok(job_id)
     }
 
     /// Spawns a dependency install/uninstall job: progress → `DepProgress`,
     /// terminal result → `DepFinished`.
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_dep_job(
-        &self,
-        conn: Connection,
-        job_id: String,
-        prefix: &str,
-        dep_id: &str,
-        proton_path: &str,
-        cancel: Arc<AtomicBool>,
-        install: bool,
-    ) {
-        let prefix = prefix.to_string();
-        let dep_id = dep_id.to_string();
-        let proton_path = proton_path.to_string();
+    fn spawn_dep_job(&self, conn: Connection, spec: DepJobSpec) {
+        let DepJobSpec {
+            job_id,
+            prefix,
+            dep_id,
+            proton_path,
+            cancel,
+            install,
+        } = spec;
         let jobs = self.dep_jobs.clone();
         // Hold a work token for the job's lifetime: a multi-minute winetricks
         // install must keep the idle-exit at bay even with no game running.
@@ -231,7 +237,7 @@ impl Manager {
                 Err(e) => {
                     let job = if install { "install" } else { "removal" };
                     warn!("[dep:{dep_id}] {job} in '{prefix}' failed: {e}");
-                    (false, e)
+                    (false, e.to_string())
                 }
             };
             if let Err(e) = emit_dep_finished(&conn, &job_id, success, &message).await {
@@ -507,7 +513,7 @@ impl Manager {
                 .await
                 .map_err(|e| {
                     warn!("RunInPrefix '{program}' in '{prefix}' failed: {e}");
-                    leyen_ipc::Error::Failed(e)
+                    leyen_ipc::Error::Failed(e.to_string())
                 })
         })
         .await
@@ -523,7 +529,7 @@ impl Manager {
             })
             .await
             .map_err(|e| leyen_ipc::Error::Failed(e.to_string()))?
-            .map_err(leyen_ipc::Error::Failed)?;
+            .map_err(|e| leyen_ipc::Error::Failed(e.to_string()))?;
             Ok(leyen_ipc::DepStatus {
                 installed: state.installed.into_keys().collect(),
             })

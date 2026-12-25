@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use leyen_model::deps::get_deps_cache_dir;
-use leyen_model::tr;
 use log::warn;
 use tokio::process::Command as AsyncCommand;
 
+use crate::deps::DepError;
 use crate::sandbox::{Confined, SandboxRequest, Share, confine_in_scope, is_available};
 
 use super::snapshot::{
@@ -23,14 +23,6 @@ const STDERR_TAIL_LINES: usize = 10;
 /// How long a stopped command gets to end after SIGTERM, and again after SIGKILL.
 const POST_KILL_WAIT: Duration = Duration::from_secs(5);
 
-pub(super) fn join_err(e: tokio::task::JoinError) -> String {
-    if e.is_panic() {
-        format!("blocking task panicked: {e}")
-    } else {
-        format!("blocking task canceled: {e}")
-    }
-}
-
 /// Runs a umu command to completion with a timeout, sandboxed in a transient
 /// systemd user scope like a game. Cancel and the timeout stop the whole scope —
 /// every process the command started, including those that left its process group
@@ -39,7 +31,7 @@ pub(in crate::deps) async fn run_umu_command(
     cmd: AsyncCommand,
     label: String,
     cancel: Arc<AtomicBool>,
-) -> Result<std::process::Output, String> {
+) -> Result<std::process::Output, DepError> {
     run_umu_command_watched(cmd, label, cancel, None).await
 }
 
@@ -53,24 +45,21 @@ pub(super) async fn run_umu_command_watched(
     label: String,
     cancel: Arc<AtomicBool>,
     on_line: Option<LineWatcher>,
-) -> Result<std::process::Output, String> {
+) -> Result<std::process::Output, DepError> {
     if !tokio::task::spawn_blocking(crate::launch::systemd_user_available)
         .await
         .unwrap_or(false)
     {
-        return Err(tr!("systemd-required-deps"));
+        return Err(DepError::SystemdRequired);
     }
     // An installer is a Windows program from the internet: no sandbox, no run.
-    tokio::task::spawn_blocking(is_available)
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()))?;
+    tokio::task::spawn_blocking(is_available).await??;
 
     let settings = crate::config::load_settings().await;
     let unit = format!("leyen-dep-{}.scope", uuid::Uuid::new_v4());
     let shares =
         tokio::task::spawn_blocking(move || dependency_shares(&settings.global_sandbox_folders))
-            .await
-            .map_err(join_err)?;
+            .await?;
     let sandbox = dependency_sandbox(&cmd, shares);
     let Confined {
         command: mut scoped,
@@ -89,17 +78,15 @@ pub(super) async fn run_umu_command_watched(
                 lease.spawned(child.id());
                 run_umu_command_inner(child, unit, label, cancel, on_line).await
             }
-            Err(e) => {
+            Err(source) => {
                 drop(lease);
-                Err(format!("Failed to launch {}: {}", label, e))
+                Err(DepError::CommandLaunch { label, source })
             }
         };
         crate::sandbox::release_namespace(&sandbox.prefix_path).await;
         output
     })
-    .await
-    .map_err(|e| format!("Command task panicked: {e}"))
-    .and_then(|r| r)
+    .await?
 }
 
 /// Stops what a dependency job left running when the daemon running it died:
@@ -133,19 +120,23 @@ pub(super) fn record_pending(
     prefix: &str,
     dep_id: &str,
     before: &PrefixSnapshot,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, DepError> {
     let pending = PendingInstall {
         prefix: prefix.to_string(),
         dep_id: dep_id.to_string(),
         files_before: before.files.clone(),
     };
     let dir = pending_installs_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create '{}': {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|source| DepError::PendingDirCreate {
+        path: dir.clone(),
+        source,
+    })?;
     let path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
-    let json = serde_json::to_string(&pending)
-        .map_err(|e| format!("Failed to serialize the pending install: {e}"))?;
-    leyen_model::paths::atomic_write(&path, &json)
-        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+    let json = serde_json::to_string(&pending).map_err(DepError::PendingSerialize)?;
+    leyen_model::paths::atomic_write(&path, &json).map_err(|source| DepError::PendingWrite {
+        path: path.clone(),
+        source,
+    })?;
     Ok(path)
 }
 
@@ -230,7 +221,7 @@ async fn run_umu_command_inner(
     label: String,
     cancel: Arc<AtomicBool>,
     on_line: Option<LineWatcher>,
-) -> Result<std::process::Output, String> {
+) -> Result<std::process::Output, DepError> {
     // Until systemd-run has registered the scope, the command is only reachable
     // as this child.
     let pidfd = child
@@ -271,14 +262,17 @@ async fn run_umu_command_inner(
     loop {
         tokio::select! {
             out = &mut wait_fut => {
-                return out.map_err(|e| format!("Failed to run {}: {}", label, e));
+                return out.map_err(|source| DepError::CommandRun { label, source });
             }
             _ = tokio::time::sleep(Duration::from_millis(200)) => {
                 let error = if cancel.load(Ordering::Relaxed) {
-                    tr!("dep-cancelled")
+                    DepError::Cancelled
                 } else if start.elapsed() >= timeout {
                     warn!("[dep] '{}' timed out after {} seconds", label, COMMAND_TIMEOUT_SECS);
-                    format!("'{}' timed out after {} seconds", label, COMMAND_TIMEOUT_SECS)
+                    DepError::CommandTimedOut {
+                        label,
+                        timeout_secs: COMMAND_TIMEOUT_SECS,
+                    }
                 } else {
                     continue;
                 };
@@ -321,7 +315,7 @@ pub(super) fn stderr_tail(stderr: &[u8]) -> String {
 
 /// Refuses a Proton umu-run cannot use: it exits 0 then, having run nothing.
 /// An empty path is umu-launcher's own Proton.
-pub(super) async fn check_proton(proton_path: &str) -> Result<(), String> {
+pub(super) async fn check_proton(proton_path: &str) -> Result<(), DepError> {
     if proton_path.is_empty() {
         return Ok(());
     }
@@ -329,13 +323,12 @@ pub(super) async fn check_proton(proton_path: &str) -> Result<(), String> {
     let usable = tokio::task::spawn_blocking(move || {
         dir.join("proton").is_file() && dir.join("toolmanifest.vdf").is_file()
     })
-    .await
-    .map_err(join_err)?;
+    .await?;
     if usable {
         Ok(())
     } else {
         warn!("[dep] Proton '{proton_path}' has no proton script or toolmanifest.vdf");
-        Err(tr!("proton-version-not-found"))
+        Err(DepError::ProtonNotFound)
     }
 }
 

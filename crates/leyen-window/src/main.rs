@@ -7,6 +7,7 @@ mod app;
 mod daemon;
 mod dependencies;
 mod desktop;
+mod error;
 mod form;
 mod format;
 mod game_form;

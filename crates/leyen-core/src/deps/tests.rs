@@ -35,7 +35,7 @@ async fn test_sha256_verification() {
     fs::write(&test_file, "corrupted").unwrap();
     let result = execute_dep_step(&step, "/tmp", "/tmp", &cache_path, &cancel).await;
     // curl's own reason reaches the message.
-    let error = result.unwrap_err();
+    let error = result.unwrap_err().to_string();
     assert!(!error.trim_end().ends_with(':'), "no reason given: {error}");
     assert!(!test_file.exists()); // Stale copy deleted before the retry
     // No temp file left behind by the failed download.
@@ -91,6 +91,8 @@ async fn test_uninstall_dep_rejects_corrupt_state() {
     let cancel = Arc::new(AtomicBool::new(false));
     let result = uninstall_dep("nonexistent-dep", &prefix_path, "", cancel, |_, _, _| {}).await;
 
-    let err = result.expect_err("corrupt state must error, not report 'no longer tracked'");
+    let err = result
+        .expect_err("corrupt state must error, not report 'no longer tracked'")
+        .to_string();
     assert!(err.contains("corrupt"), "unexpected error message: {err}");
 }

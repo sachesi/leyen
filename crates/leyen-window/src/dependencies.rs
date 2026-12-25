@@ -17,6 +17,7 @@ use meridian_toolkit::prelude::*;
 
 use crate::app::Message;
 use crate::daemon::{self, DaemonEvent, off_loop};
+use crate::error::{DaemonError, WindowError};
 
 /// Backstop for a job whose daemon dies without ever sending `DepFinished`,
 /// `DaemonRestarted`, or `Error`: without this the row would spin forever.
@@ -39,9 +40,9 @@ pub enum Dep {
     Run(Operation, &'static str),
     Cancel,
     /// What the prefix has installed, read again.
-    Read(Result<Installed, String>),
+    Read(Result<Installed, WindowError>),
     /// The daemon took the job, or said why not.
-    Started(Result<String, String>),
+    Started(Result<String, DaemonError>),
     /// Removing `dep_id` was confirmed, with what removing it does.
     ConfirmRemove(&'static str, String),
     Confirmed,
@@ -94,11 +95,11 @@ fn category_position(category: &str) -> usize {
 }
 
 /// Reads what `prefix` has installed, off the loop.
-pub async fn read_installed(prefix: String) -> Result<Installed, String> {
+pub async fn read_installed(prefix: String) -> Result<Installed, WindowError> {
     off_loop(move || {
         let state = read_prefix_dep_state_checked(&prefix).map_err(|e| {
             log::warn!("dependency state of the prefix cannot be read: {e}");
-            tr!("prefix-deps-damaged")
+            WindowError::PrefixDepsDamaged
         })?;
         let components = DEP_PROFILES
             .iter()
@@ -128,15 +129,15 @@ pub async fn read_installed(prefix: String) -> Result<Installed, String> {
         })
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(WindowError::BackgroundTaskFailed))
 }
 
 impl Dependencies {
     /// The page for `prefix`, or why it cannot be opened now. An empty prefix means
     /// the default one.
-    pub async fn open(prefix: String, proton: String) -> Result<Self, String> {
+    pub async fn open(prefix: String, proton: String) -> Result<Self, WindowError> {
         if !daemon::running_games_snapshot().await.is_empty() {
-            return Err(tr!("close-games-before-deps"));
+            return Err(WindowError::CloseGamesBeforeDeps);
         }
         let prefix = if prefix.trim().is_empty() {
             let default = daemon::load_settings().await.default_prefix_path;
@@ -239,7 +240,7 @@ impl Dependencies {
                     job.heard = Instant::now();
                 }
             }
-            Dep::Started(Err(reason)) => return self.finish(false, Some(reason)),
+            Dep::Started(Err(reason)) => return self.finish(false, Some(reason.to_string())),
             Dep::Cancel => {
                 if let Some(job) = &mut self.job
                     && let Some(id) = job.id.clone()
@@ -249,7 +250,7 @@ impl Dependencies {
                 }
             }
             Dep::Read(Ok(installed)) => self.installed = installed,
-            Dep::Read(Err(reason)) => return Some(Work::Toast(reason)),
+            Dep::Read(Err(reason)) => return Some(Work::Toast(reason.to_string())),
             Dep::Check => {
                 if self
                     .job
@@ -287,7 +288,7 @@ impl Dependencies {
             return (false, None);
         };
         match event {
-            DaemonEvent::DepProgress { job_id, msg, .. } if job.id.as_ref() == Some(job_id) => {
+            DaemonEvent::DepProgress { job_id, msg } if job.id.as_ref() == Some(job_id) => {
                 job.heard = Instant::now();
                 let changed = job.progress != *msg;
                 job.progress.clone_from(msg);

@@ -4,6 +4,7 @@
 //! use: a game cannot launch on it and the daemon starts no dependency job.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -20,7 +21,40 @@ use crate::launch::{
     systemctl_show_property, systemd_user_available, unit_is_active,
 };
 use crate::runtime::umu::{UmuReservation, get_umu_run_path, is_umu_run_available};
-use crate::sandbox::{Confined, SandboxRequest, confine_in_scope, is_available};
+use crate::sandbox::{Confined, SandboxError, SandboxRequest, confine_in_scope, is_available};
+
+#[derive(Debug, thiserror::Error)]
+pub enum PrefixToolError {
+    PrefixPathRequired,
+    PathNotAFile(String),
+    UmuNotInstalled,
+    SystemdRequired,
+    Sandbox(#[from] SandboxError),
+    SpawnFailed {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+    TaskFailed(#[from] tokio::task::JoinError),
+}
+
+impl fmt::Display for PrefixToolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrefixPathRequired => f.write_str(&tr!("prefix-path-required")),
+            Self::PathNotAFile(path) => f.write_str(&tr!("path-not-a-file", path = path)),
+            Self::UmuNotInstalled => f.write_str(&tr!("umu-not-installed")),
+            Self::SystemdRequired => f.write_str(&tr!("systemd-required-prefix-tool")),
+            Self::Sandbox(err) => err.fmt(f),
+            Self::SpawnFailed { program, source } => f.write_str(&tr!(
+                "failed-to-run-program",
+                program = program,
+                error = source.to_string()
+            )),
+            Self::TaskFailed(err) => err.fmt(f),
+        }
+    }
+}
 
 /// Every program running in a prefix, by the scope unit it runs in.
 fn running() -> MutexGuard<'static, HashMap<String, PrefixProgram>> {
@@ -92,10 +126,14 @@ pub fn any_running() -> bool {
 /// `regedit`, or the absolute path of a file, whose folder it runs in. Its output
 /// goes to the log, and the prefix stays in use until every process it started
 /// has ended.
-pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Result<(), String> {
+pub async fn run_in_prefix(
+    program: &str,
+    prefix: &str,
+    proton_path: &str,
+) -> Result<(), PrefixToolError> {
     let prefix = prefix.trim().to_string();
     if prefix.is_empty() {
-        return Err(tr!("prefix-path-required"));
+        return Err(PrefixToolError::PrefixPathRequired);
     }
     let (label, game_id, working_dir) = match program {
         "winecfg" | "regedit" => (program.to_string(), format!("leyen-{program}"), None),
@@ -106,7 +144,7 @@ pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Re
                 .await
                 .unwrap_or(false);
             if !file.is_absolute() || !is_file {
-                return Err(tr!("path-not-a-file", path = path));
+                return Err(PrefixToolError::PathNotAFile(path.to_string()));
             }
             let label = file
                 .file_name()
@@ -124,18 +162,16 @@ pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Re
         .await
         .unwrap_or(false)
     {
-        return Err(tr!("umu-not-installed"));
+        return Err(PrefixToolError::UmuNotInstalled);
     }
     if !tokio::task::spawn_blocking(systemd_user_available)
         .await
         .unwrap_or(false)
     {
-        return Err(tr!("systemd-required-prefix-tool"));
+        return Err(PrefixToolError::SystemdRequired);
     }
     // Wine runs here too: sandboxed like a game, refused the same way.
-    tokio::task::spawn_blocking(is_available)
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()))?;
+    tokio::task::spawn_blocking(is_available).await??;
 
     let is_own_program = !matches!(program, "winecfg" | "regedit");
     let program_folder = working_dir.clone();
@@ -156,10 +192,9 @@ pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Re
             log::warn!("{reason}");
         }
         shares.extend(shared);
-        Ok::<_, String>(shares)
+        Ok::<_, SandboxError>(shares)
     })
-    .await
-    .unwrap_or_else(|e| Err(e.to_string()))?;
+    .await??;
 
     let mut cmd = AsyncCommand::new(get_umu_run_path());
     cmd.arg(program);
@@ -196,16 +231,15 @@ pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Re
     scoped.stderr(Stdio::piped());
     let mut child = match scoped.spawn() {
         Ok(child) => child,
-        Err(e) => {
+        Err(source) => {
             // Nothing enters the prefix's holder now; one started for this program
             // would otherwise idle until the next game on the prefix ends.
             drop(lease);
             crate::sandbox::release_namespace(&prefix).await;
-            return Err(tr!(
-                "failed-to-run-program",
-                program = &label,
-                error = e.to_string()
-            ));
+            return Err(PrefixToolError::SpawnFailed {
+                program: label,
+                source,
+            });
         }
     };
     lease.spawned(child.id());

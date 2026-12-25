@@ -5,7 +5,7 @@ use leyen_model::models::Game;
 fn refuses_newer_schema_version() {
     let path = Path::new("games.toml");
     let err = check_games_config_version(GAMES_CONFIG_VERSION + 1, path).unwrap_err();
-    assert!(err.contains("newer version of leyen"), "{err}");
+    assert!(err.to_string().contains("newer version of leyen"), "{err}");
 
     check_games_config_version(GAMES_CONFIG_VERSION, path).unwrap();
 }

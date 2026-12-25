@@ -10,12 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use leyen_model::tr;
 use sha2::{Digest, Sha256};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use super::{runtime_dir, tools};
+use super::{SandboxError, runtime_dir, tools};
 use crate::launch::{in_scope, stop_scope_verified, systemctl_show_property, unit_is_active};
 
 /// Held from looking the holder up until the program that enters it has, so
@@ -87,12 +86,12 @@ fn holder_pid(unit: &str) -> Option<u32> {
 
 /// The holder for `prefix`, started if there is none, and the lease to keep
 /// until the program entering it has been spawned.
-pub(super) async fn holder(prefix: &str) -> Result<(u32, Lease), String> {
+pub(super) async fn holder(prefix: &str) -> Result<(u32, Lease), SandboxError> {
     let gate = gate().lock_owned().await;
     let prefix = prefix.to_string();
     let pid = tokio::task::spawn_blocking(move || start_holder(&unit_name(&prefix)))
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(SandboxError::prepare)??;
     let lease = Lease {
         _gate: gate,
         namespace: fs::read_link(format!("/proc/{pid}/ns/pid")).ok(),
@@ -100,17 +99,16 @@ pub(super) async fn holder(prefix: &str) -> Result<(u32, Lease), String> {
     Ok((pid, lease))
 }
 
-fn start_holder(unit: &str) -> Result<u32, String> {
+fn start_holder(unit: &str) -> Result<u32, SandboxError> {
     if unit_is_active(unit) == Some(true)
         && let Some(pid) = holder_pid(unit)
     {
         return Ok(pid);
     }
-    let failed = || tr!("sandbox-pidns-failed");
     let tools = tools()?;
-    let sleep = super::find_program_unresolved("sleep").ok_or_else(failed)?;
+    let sleep = super::find_program_unresolved("sleep").ok_or(SandboxError::PidnsFailed)?;
     let shared = shared_dir();
-    fs::create_dir_all(&shared).map_err(|_| failed())?;
+    fs::create_dir_all(&shared).map_err(|_| SandboxError::PidnsFailed)?;
 
     let mut bwrap = AsyncCommand::new(&tools.bwrap);
     bwrap.args(["--unshare-user", "--unshare-pid", "--bind", "/", "/"]);
@@ -128,7 +126,7 @@ fn start_holder(unit: &str) -> Result<u32, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut holder = scoped.spawn().map_err(|_| failed())?;
+    let mut holder = scoped.spawn().map_err(|_| SandboxError::PidnsFailed)?;
     // systemd-run execs bwrap, which stays this process's child until the
     // holder is stopped; waiting on it is what clears it from the process table.
     tokio::spawn(async move {
@@ -141,7 +139,7 @@ fn start_holder(unit: &str) -> Result<u32, String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(failed())
+    Err(SandboxError::PidnsFailed)
 }
 
 /// Stops the holder of `prefix` once nothing but the holder is left in it.

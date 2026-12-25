@@ -14,20 +14,20 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
-use super::{prepare_error, runtime_dir};
+use super::{SandboxError, runtime_dir};
 
 /// The socket to bind into every sandbox, created once per session and shared:
 /// it carries no state, and a refused connection is the same for everyone.
-pub(super) fn dead_socket() -> Result<PathBuf, String> {
+pub(super) fn dead_socket() -> Result<PathBuf, SandboxError> {
     let dir = PathBuf::from(runtime_dir()).join("leyen");
-    fs::create_dir_all(&dir).map_err(prepare_error)?;
+    fs::create_dir_all(&dir).map_err(SandboxError::prepare)?;
     place_dead_socket(dir.join("bus"))
 }
 
 /// Puts a socket nobody listens on at `path`. Bound under a temporary name and
 /// renamed over it, so a sandbox starting at the same moment sees one socket or
 /// the other and never a half-made one.
-pub(super) fn place_dead_socket(path: PathBuf) -> Result<PathBuf, String> {
+pub(super) fn place_dead_socket(path: PathBuf) -> Result<PathBuf, SandboxError> {
     if is_socket(&path) {
         return Ok(path);
     }
@@ -38,11 +38,11 @@ pub(super) fn place_dead_socket(path: PathBuf) -> Result<PathBuf, String> {
     // while this is open — the daemon launching a game — passes the listening
     // descriptor to its child until the exec closes it, and a connection made in
     // that moment would be accepted rather than refused.
-    let listener = UnixListener::bind(&pending).map_err(prepare_error)?;
+    let listener = UnixListener::bind(&pending).map_err(SandboxError::prepare)?;
     // SAFETY: the descriptor is this listener's and outlives the call.
     unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
     drop(listener);
-    fs::rename(&pending, &path).map_err(prepare_error)?;
+    fs::rename(&pending, &path).map_err(SandboxError::prepare)?;
     Ok(path)
 }
 

@@ -18,6 +18,7 @@
 //!   or systemd to start a unit outside the sandbox.
 
 mod bus;
+mod error;
 mod paths;
 mod pidns;
 pub mod seccomp;
@@ -31,10 +32,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use leyen_model::paths::get_data_dir;
-use leyen_model::tr;
 use log::info;
 use tokio::process::Command as AsyncCommand;
 
+pub use error::SandboxError;
 use paths::prepare_directories;
 pub use paths::{check_folder, shares_from, validate_prefix_path};
 
@@ -95,21 +96,21 @@ pub struct Confined {
 /// Resolves the tools and proves a sandbox can be built here, once per daemon
 /// life. Without the pieces, or without unprivileged user namespaces, this is
 /// where the launch fails, with a message worth reading.
-fn tools() -> Result<&'static Tools, String> {
-    static TOOLS: OnceLock<Result<Tools, String>> = OnceLock::new();
+fn tools() -> Result<&'static Tools, SandboxError> {
+    static TOOLS: OnceLock<Result<Tools, SandboxError>> = OnceLock::new();
     TOOLS
         .get_or_init(probe_tools)
         .as_ref()
-        .map_err(String::clone)
+        .map_err(Clone::clone)
 }
 
-fn probe_tools() -> Result<Tools, String> {
-    let bwrap = find_program("bwrap").ok_or_else(|| tr!("sandbox-bubblewrap-required"))?;
-    let nsenter = find_program("nsenter").ok_or_else(|| tr!("sandbox-nsenter-required"))?;
+fn probe_tools() -> Result<Tools, SandboxError> {
+    let bwrap = find_program("bwrap").ok_or(SandboxError::BubblewrapRequired)?;
+    let nsenter = find_program("nsenter").ok_or(SandboxError::NsenterRequired)?;
 
     // The real thing in miniature: a user namespace, a PID namespace and the
     // filter.
-    let filter = SeccompFilter::compile().map_err(prepare_error)?;
+    let filter = SeccompFilter::compile().map_err(SandboxError::prepare)?;
     let mut probe = std::process::Command::new(&bwrap);
     probe.args(system_args());
     probe.args([
@@ -128,10 +129,12 @@ fn probe_tools() -> Result<Tools, String> {
     probe.arg("--");
     probe.arg(&bwrap);
     probe.arg("--version");
-    filter.place_on_std_fd(&mut probe).map_err(prepare_error)?;
+    filter
+        .place_on_std_fd(&mut probe)
+        .map_err(SandboxError::prepare)?;
     let output = probe
         .output()
-        .map_err(|e| tr!("sandbox-bubblewrap-start-failed", error = e.to_string()))?;
+        .map_err(|e| SandboxError::BubblewrapStartFailed(e.to_string()))?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let reason = if reason.is_empty() {
@@ -139,15 +142,11 @@ fn probe_tools() -> Result<Tools, String> {
         } else {
             reason
         };
-        return Err(tr!("sandbox-create-failed", reason = &reason));
+        return Err(SandboxError::CreateFailed(reason));
     }
 
     info!("Sandbox ready: {}", bwrap.display());
     Ok(Tools { bwrap, nsenter })
-}
-
-fn prepare_error(error: impl std::fmt::Display) -> String {
-    tr!("sandbox-prepare-failed", error = error.to_string())
 }
 
 /// Every place a program is looked for, in order: `PATH` and the usual system
@@ -192,7 +191,7 @@ fn find_program_unresolved(name: &str) -> Option<PathBuf> {
 }
 
 /// Whether a sandbox can be built. Cheap after the first call.
-pub fn is_available() -> Result<(), String> {
+pub fn is_available() -> Result<(), SandboxError> {
     tools().map(|_| ())
 }
 
@@ -591,9 +590,9 @@ pub async fn confine_in_scope(
     command: &AsyncCommand,
     unit: &str,
     request: &SandboxRequest,
-) -> Result<Confined, String> {
+) -> Result<Confined, SandboxError> {
     if request.prefix_path.trim().is_empty() {
-        return Err(tr!("prefix-path-required"));
+        return Err(SandboxError::PrefixPathRequired);
     }
     let tools = tools()?;
 
@@ -601,13 +600,13 @@ pub async fn confine_in_scope(
     let host = tokio::task::spawn_blocking(move || {
         let host = HostLayout::detect(bus::dead_socket()?);
         prepare_directories(&directories, &host)?;
-        Ok::<_, String>(host)
+        Ok::<_, SandboxError>(host)
     })
     .await
-    .map_err(prepare_error)??;
+    .map_err(SandboxError::prepare)??;
 
     let env = sandbox_env(command, &host);
-    let filter = SeccompFilter::compile().map_err(prepare_error)?;
+    let filter = SeccompFilter::compile().map_err(SandboxError::prepare)?;
 
     let (holder, lease) = pidns::holder(&request.prefix_path).await?;
     let inner = command.as_std();
@@ -621,7 +620,9 @@ pub async fn confine_in_scope(
     }
 
     let mut scoped = crate::launch::in_scope(&sandboxed, unit);
-    filter.place_on_fd(&mut scoped).map_err(prepare_error)?;
+    filter
+        .place_on_fd(&mut scoped)
+        .map_err(SandboxError::prepare)?;
 
     Ok(Confined {
         command: scoped,

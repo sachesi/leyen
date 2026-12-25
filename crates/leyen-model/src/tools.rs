@@ -30,9 +30,4 @@ pub fn mangohud_available() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn empty_command_is_not_available() {
-        assert!(!super::command_available(""));
-    }
-}
+mod tests;

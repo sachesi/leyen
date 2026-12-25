@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::daemon::off_loop;
@@ -157,10 +158,28 @@ fn desktop_icon(game: &Game) -> String {
 fn desired_desktop_entry_path(game: &Game, group: Option<&GameGroup>) -> PathBuf {
     let dir = applications_dir_path();
     let plain_name = desktop_entry_file_name(game, group);
-    let existing_content = fs::read_to_string(dir.join(&plain_name)).ok();
-    let file_name =
-        disambiguate_file_name(&plain_name, &game.leyen_id, existing_content.as_deref());
-    dir.join(file_name)
+    desired_desktop_entry_path_in(&dir, &plain_name, &game.leyen_id)
+}
+
+fn desired_desktop_entry_path_in(dir: &Path, plain_name: &str, leyen_id: &str) -> PathBuf {
+    let existing_content = fs::read_to_string(dir.join(plain_name)).ok();
+    let candidate = disambiguate_file_name(plain_name, leyen_id, existing_content.as_deref());
+    if candidate == plain_name {
+        return dir.join(candidate);
+    }
+    let stem = candidate.strip_suffix(".desktop").unwrap_or(&candidate);
+    let mut name = candidate.clone();
+    let mut n = 2u32;
+    loop {
+        let path = dir.join(&name);
+        match fs::read_to_string(&path) {
+            Ok(content) if !content_owns_leyen_id(&content, leyen_id) => {
+                name = format!("{stem}-{n}.desktop");
+                n = n.saturating_add(1);
+            }
+            _ => return path,
+        }
+    }
 }
 
 fn disambiguate_file_name(
@@ -224,15 +243,28 @@ fn owned_desktop_entries_in(dir: &Path) -> HashMap<String, Vec<PathBuf>> {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"));
-        let Some(content) = is_desktop.then(|| fs::read_to_string(&path).ok()).flatten() else {
+        if !is_desktop {
+            continue;
+        }
+        let Ok(file) = File::open(&path) else {
             continue;
         };
-        let ids: HashSet<&str> = content
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("Exec=leyen run "))
-            .collect();
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut ids: HashSet<String> = HashSet::new();
+        while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let trimmed = line.trim();
+            if let Some(id) = trimmed.strip_prefix("Exec=leyen run ") {
+                ids.insert(id.to_string());
+                break;
+            }
+            if trimmed.starts_with("Exec=") {
+                break;
+            }
+            line.clear();
+        }
         for id in ids {
-            owned.entry(id.to_string()).or_default().push(path.clone());
+            owned.entry(id).or_default().push(path.clone());
         }
     }
     owned
@@ -410,5 +442,22 @@ mod tests {
             disambiguate_file_name("Nier Replicant.desktop", "ly-1234", Some(foreign_content)),
             "Nier Replicant-ly-1234.desktop"
         );
+    }
+
+    #[test]
+    fn desired_path_handles_double_collision_on_suffixed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Game.desktop"),
+            "[Desktop Entry]\nExec=other-app\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Game-ly-1234.desktop"),
+            "[Desktop Entry]\nExec=another-app\n",
+        )
+        .unwrap();
+        let chosen = super::desired_desktop_entry_path_in(dir.path(), "Game.desktop", "ly-1234");
+        assert_eq!(chosen, dir.path().join("Game-ly-1234-2.desktop"));
     }
 }

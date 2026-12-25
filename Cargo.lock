@@ -1283,7 +1283,6 @@ dependencies = [
 name = "leyen-ipc"
 version = "0.11.0"
 dependencies = [
- "leyen-model",
  "serde",
  "zbus 6.11.1",
 ]

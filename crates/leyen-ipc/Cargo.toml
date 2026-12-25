@@ -10,6 +10,5 @@ publish.workspace = true
 description = "The D-Bus interface between Leyen's daemon and its clients"
 
 [dependencies]
-leyen-model.workspace = true
 serde.workspace = true
 zbus.workspace = true

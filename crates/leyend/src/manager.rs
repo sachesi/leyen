@@ -200,49 +200,77 @@ impl Manager {
         // install must keep the idle-exit at bay even with no game running.
         let work = ActivityGuard::new();
 
-        // Progress callback emits DepProgress. Called on the tokio runtime.
+        let (progress_tx, progress_rx) =
+            tokio::sync::watch::channel::<Option<crate::relays::DepProgressUpdate>>(None);
+        let on_progress = crate::relays::dep_progress_callback(progress_tx);
         let progress_ctx = Arc::new((conn.clone(), job_id.clone(), prefix.clone(), dep_id.clone()));
-        let rt = self.rt.clone();
-        let on_progress = move |step: usize, total: usize, msg: String| {
-            let ctx = progress_ctx.clone();
-            let fraction = if total > 0 {
-                step as f64 / total as f64
-            } else {
-                0.0
-            };
-            rt.spawn(async move {
-                let (conn, job_id, prefix, dep_id) = (&ctx.0, &ctx.1, &ctx.2, &ctx.3);
-                if let Err(e) =
-                    emit_dep_progress(conn, job_id, prefix, dep_id, "running", fraction, &msg).await
-                {
-                    warn!("leyend: failed to emit DepProgress: {e}");
-                }
-            });
-        };
 
         self.rt.spawn(async move {
             let _work = work;
             let mut job_guard = DepJobGuard::new(jobs, job_id.clone());
-            let result = if install {
-                leyen_core::deps::install_dep(&dep_id, &prefix, &proton_path, cancel, on_progress)
+            let dep_id_run = dep_id.clone();
+            let prefix_run = prefix.clone();
+            let job = async move {
+                if install {
+                    leyen_core::deps::install_dep(
+                        &dep_id_run,
+                        &prefix_run,
+                        &proton_path,
+                        cancel,
+                        on_progress,
+                    )
                     .await
-            } else {
-                leyen_core::deps::uninstall_dep(&dep_id, &prefix, &proton_path, cancel, on_progress)
+                } else {
+                    leyen_core::deps::uninstall_dep(
+                        &dep_id_run,
+                        &prefix_run,
+                        &proton_path,
+                        cancel,
+                        on_progress,
+                    )
                     .await
-            };
-            job_guard.finish();
-            drop(job_guard);
-            let (success, message) = match result {
-                Ok(note) => (true, note.unwrap_or_default()),
-                Err(e) => {
-                    let job = if install { "install" } else { "removal" };
-                    warn!("[dep:{dep_id}] {job} in '{prefix}' failed: {e}");
-                    (false, e.to_string())
                 }
             };
-            if let Err(e) = emit_dep_finished(&conn, &job_id, success, &message).await {
-                warn!("leyend: failed to emit DepFinished: {e}");
-            }
+
+            crate::relays::run_dep_job_lifecycle(
+                progress_rx,
+                job,
+                move |update| {
+                    let ctx = progress_ctx.clone();
+                    async move {
+                        let (conn, job_id, prefix, dep_id) = (&ctx.0, &ctx.1, &ctx.2, &ctx.3);
+                        if let Err(e) = emit_dep_progress(
+                            conn,
+                            job_id,
+                            prefix,
+                            dep_id,
+                            "running",
+                            update.fraction,
+                            &update.msg,
+                        )
+                        .await
+                        {
+                            warn!("leyend: failed to emit DepProgress: {e}");
+                        }
+                    }
+                },
+                move |result| async move {
+                    job_guard.finish();
+                    drop(job_guard);
+                    let (success, message) = match result {
+                        Ok(note) => (true, note.unwrap_or_default()),
+                        Err(e) => {
+                            let job = if install { "install" } else { "removal" };
+                            warn!("[dep:{dep_id}] {job} in '{prefix}' failed: {e}");
+                            (false, e.to_string())
+                        }
+                    };
+                    if let Err(e) = emit_dep_finished(&conn, &job_id, success, &message).await {
+                        warn!("leyend: failed to emit DepFinished: {e}");
+                    }
+                },
+            )
+            .await;
         });
     }
 }

@@ -277,3 +277,144 @@ async fn programs_relay_coalesces_burst_to_latest_and_notifies_idle() {
     drop(tx);
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn dep_progress_relay_serializes_and_coalesces_bursts_in_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let callback = relays::dep_progress_callback(tx);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let emitted = Arc::new(Mutex::new(Vec::<relays::DepProgressUpdate>::new()));
+
+    let handle = {
+        let gate = gate.clone();
+        let started = started.clone();
+        let in_flight = in_flight.clone();
+        let max_in_flight = max_in_flight.clone();
+        let emitted = emitted.clone();
+        tokio::spawn(async move {
+            relays::run_dep_progress_relay(rx, move |update| {
+                let gate = gate.clone();
+                let started = started.clone();
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                let emitted = emitted.clone();
+                async move {
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    if update.msg == "step-1" {
+                        started.notify_one();
+                        gate.notified().await;
+                    }
+                    emitted.lock().unwrap().push(update);
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        })
+    };
+
+    callback(1, 50, "step-1".to_string());
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("first progress update should start emitting");
+
+    // Burst 49 updates while step-1 is in flight: watch coalesces to step-50.
+    for step in 2..=50_usize {
+        callback(step, 50, format!("step-{step}"));
+    }
+    drop(callback);
+    gate.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("relay should finish after callback drops")
+        .unwrap();
+
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    let log = emitted.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].msg, "step-1");
+    assert_eq!(log[1].msg, "step-50");
+    assert!((log[1].fraction - 1.0).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn dep_job_lifecycle_drains_final_progress_before_finished() {
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Progress(String),
+        Finished(bool),
+    }
+
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let callback = relays::dep_progress_callback(tx);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let job_done = Arc::new(tokio::sync::Notify::new());
+    let events = Arc::new(Mutex::new(Vec::<Event>::new()));
+
+    let lifecycle = {
+        let gate = gate.clone();
+        let first_started = first_started.clone();
+        let job_done = job_done.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            let first_started_job = first_started.clone();
+            let job = async move {
+                callback(1, 3, "download".to_string());
+                first_started_job.notified().await;
+                callback(2, 3, "extract".to_string());
+                callback(3, 3, "register".to_string());
+                drop(callback);
+                job_done.notify_one();
+                true
+            };
+            let events_progress = events.clone();
+            let events_finished = events.clone();
+            relays::run_dep_job_lifecycle(
+                rx,
+                job,
+                move |update| {
+                    let gate = gate.clone();
+                    let first_started = first_started.clone();
+                    let events = events_progress.clone();
+                    async move {
+                        if update.msg == "download" {
+                            first_started.notify_one();
+                            gate.notified().await;
+                        }
+                        events.lock().unwrap().push(Event::Progress(update.msg));
+                    }
+                },
+                move |ok| async move {
+                    events_finished.lock().unwrap().push(Event::Finished(ok));
+                },
+            )
+            .await;
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(1), job_done.notified())
+        .await
+        .expect("job should finish and drop progress sender while first emit is gated");
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), lifecycle)
+        .await
+        .expect("lifecycle should finish")
+        .unwrap();
+
+    let recorded = events.lock().unwrap();
+    assert_eq!(
+        *recorded,
+        vec![
+            Event::Progress("download".to_string()),
+            Event::Progress("register".to_string()),
+            Event::Finished(true),
+        ]
+    );
+}

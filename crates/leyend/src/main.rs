@@ -21,10 +21,38 @@ use leyen_model::library::{find_game_by_leyen_id, flatten_games};
 /// exits. Activation restarts it on the next call.
 const IDLE_EXIT_SECONDS: u64 = 30;
 
+/// Max size of a `SaveLibrary` TOML payload over D-Bus (8 MiB, far beyond any
+/// real library while preventing unbounded allocation before parsing).
+const MAX_LIBRARY_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
 /// Max concurrent dependency jobs (`dep_jobs` entries). Generous for real
 /// multi-prefix use, but stops a buggy/looping client from spawning unbounded
 /// curl/umu-run children by varying `prefix`.
 const MAX_DEP_JOBS: usize = 4;
+
+static IDLE_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn idle_notify() -> &'static tokio::sync::Notify {
+    IDLE_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+type LibraryIdCache = Arc<tokio::sync::RwLock<Option<HashMap<String, String>>>>;
+
+fn validate_library_payload_size(len: usize) -> Result<(), leyen_ipc::Error> {
+    if len > MAX_LIBRARY_PAYLOAD_BYTES {
+        return Err(leyen_ipc::Error::Failed(format!(
+            "Library payload too large ({len} bytes, max {MAX_LIBRARY_PAYLOAD_BYTES})"
+        )));
+    }
+    Ok(())
+}
+
+fn library_id_map(items: &[leyen_model::models::LibraryItem]) -> HashMap<String, String> {
+    flatten_games(items)
+        .into_iter()
+        .map(|g| (g.id, g.leyen_id))
+        .collect()
+}
 
 /// In-flight units of work: D-Bus method bodies, dependency jobs and detached
 /// engine tasks (deferred shared-container launches). The idle-exit requires
@@ -45,7 +73,9 @@ impl ActivityGuard {
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        ACTIVE_WORK.fetch_sub(1, Ordering::SeqCst);
+        if ACTIVE_WORK.fetch_sub(1, Ordering::SeqCst) == 1 {
+            idle_notify().notify_one();
+        }
     }
 }
 
@@ -106,6 +136,8 @@ struct Manager {
     /// Serializes `SaveLibrary` bodies so the version check, the write and the
     /// version bump are atomic against concurrent saves.
     save_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Cached `game.id -> game.leyen_id` map refreshed on `SaveLibrary`.
+    library_ids: LibraryIdCache,
     /// True once the games, programs and dependency jobs an earlier daemon left
     /// running have been taken over. The name is owned and calls arrive before
     /// that; until then nothing knows a game is running.
@@ -126,6 +158,7 @@ impl Manager {
         if let Ok(mut t) = self.last_activity.lock() {
             *t = Instant::now();
         }
+        idle_notify().notify_one();
     }
 
     fn connection(&self) -> Option<Connection> {
@@ -142,21 +175,15 @@ impl Manager {
 }
 
 /// Maps the engine's running snapshots to the wire type, attaching each game's
-/// `leyen_id` from the library (the engine keys on the internal UUID).
+/// `leyen_id` from the cached library map (the engine keys on the internal UUID).
 async fn map_snapshots(
     core: Vec<leyen_core::launch::RunningGameSnapshot>,
+    cache: &LibraryIdCache,
 ) -> Vec<leyen_ipc::RunningGameSnapshot> {
-    let library = leyen_core::config::load_library()
-        .await
-        .unwrap_or_else(|e| {
-            // Signal path — keep publishing (with empty leyen_ids) but say why.
-            warn!("map_snapshots: failed to read the library: {e}");
-            Vec::new()
-        });
-    let leyen_ids: HashMap<String, String> = flatten_games(&library)
-        .into_iter()
-        .map(|g| (g.id, g.leyen_id))
-        .collect();
+    if core.is_empty() {
+        return Vec::new();
+    }
+    let leyen_ids = cached_library_ids(cache).await;
     core.into_iter()
         .map(|s| leyen_ipc::RunningGameSnapshot {
             leyen_id: leyen_ids.get(&s.game_id).cloned().unwrap_or_default(),
@@ -166,6 +193,21 @@ async fn map_snapshots(
             tracked_pid_count: s.tracked_pid_count as u64,
         })
         .collect()
+}
+
+async fn cached_library_ids(cache: &LibraryIdCache) -> HashMap<String, String> {
+    if let Some(map) = cache.read().await.as_ref() {
+        return map.clone();
+    }
+    let library = leyen_core::config::load_library()
+        .await
+        .unwrap_or_else(|e| {
+            warn!("map_snapshots: failed to read the library: {e}");
+            Vec::new()
+        });
+    let map = library_id_map(&library);
+    *cache.write().await = Some(map.clone());
+    map
 }
 
 fn map_programs(programs: Vec<leyen_core::launch::PrefixProgram>) -> Vec<leyen_ipc::PrefixProgram> {
@@ -264,7 +306,11 @@ impl Manager {
             let _work = ActivityGuard::new();
             self.touch();
             self.wait_recovered().await;
-            map_snapshots(leyen_core::launch::running_games_snapshot().await).await
+            map_snapshots(
+                leyen_core::launch::running_games_snapshot().await,
+                &self.library_ids,
+            )
+            .await
         })
         .await
     }
@@ -308,6 +354,7 @@ impl Manager {
         self.on_tokio(async move {
             let _work = ActivityGuard::new();
             self.touch();
+            validate_library_payload_size(toml_bytes.len())?;
             // Serialize saves: version check, write and bump must be atomic
             // against a concurrent SaveLibrary.
             let _save = self.save_lock.lock().await;
@@ -335,11 +382,13 @@ impl Manager {
             })
             .await
             .map_err(|e| leyen_ipc::Error::Failed(format!("Internal task error: {e}")))??;
+            let updated_ids = library_id_map(&items);
             if !leyen_core::config::save_library_merged(items).await {
                 return Err(leyen_ipc::Error::Failed(
                     "Failed to persist the library".to_string(),
                 ));
             }
+            *self.library_ids.write().await = Some(updated_ids);
             let new_version = self.library_version.fetch_add(1, Ordering::SeqCst) + 1;
             if let Err(e) = Manager::library_changed(&emitter, new_version).await {
                 warn!("leyend: failed to emit LibraryChanged: {e}");
@@ -812,6 +861,7 @@ async fn run() -> anyhow::Result<()> {
     leyen_core::logging::apply_log_settings(&settings);
 
     let (recovered_tx, recovered) = tokio::sync::watch::channel(false);
+    let library_ids: LibraryIdCache = Arc::new(tokio::sync::RwLock::new(None));
     let manager = Manager {
         rt: tokio::runtime::Handle::current(),
         conn: Arc::new(OnceLock::new()),
@@ -819,6 +869,7 @@ async fn run() -> anyhow::Result<()> {
         last_activity: Arc::new(Mutex::new(Instant::now())),
         library_version: Arc::new(AtomicU64::new(1)),
         save_lock: Arc::new(tokio::sync::Mutex::new(())),
+        library_ids: library_ids.clone(),
         recovered,
     };
     let conn_holder = manager.conn.clone();
@@ -839,7 +890,7 @@ async fn run() -> anyhow::Result<()> {
     let _ = conn_holder.set(connection.clone());
     info!("leyend: owning {} at {}", leyen_ipc::BUS_NAME, OBJECT_PATH);
 
-    install_listeners(&connection);
+    install_listeners(&connection, library_ids);
 
     // Crash recovery: re-adopt live scopes and programs in prefixes, stop the
     // dependency jobs nobody follows any more and take back what they installed,
@@ -978,7 +1029,7 @@ fn spawn_bus_watch(connection: Connection, shutdown: Arc<tokio::sync::Notify>) {
 }
 
 /// Wires the engine's publish/log hooks to D-Bus signals.
-fn install_listeners(connection: &Connection) {
+fn install_listeners(connection: &Connection, library_ids: LibraryIdCache) {
     // SessionsChanged: the engine publishes core snapshots; map + emit.
     let (sessions_tx, mut sessions_rx) =
         tokio::sync::mpsc::unbounded_channel::<Vec<leyen_core::launch::RunningGameSnapshot>>();
@@ -991,7 +1042,10 @@ fn install_listeners(connection: &Connection) {
         // that differs from the last one sent so idle ticks stay off the bus.
         let mut last: Option<Vec<leyen_ipc::RunningGameSnapshot>> = None;
         while let Some(core) = sessions_rx.recv().await {
-            let mapped = map_snapshots(core).await;
+            let mapped = map_snapshots(core, &library_ids).await;
+            if mapped.is_empty() {
+                idle_notify().notify_one();
+            }
             if last.as_ref() == Some(&mapped) {
                 continue;
             }
@@ -1019,6 +1073,9 @@ fn install_listeners(connection: &Connection) {
     let conn = connection.clone();
     spawn_supervised("programs-relay", async move {
         while let Some(programs) = programs_rx.recv().await {
+            if programs.is_empty() {
+                idle_notify().notify_one();
+            }
             if let Err(e) = conn
                 .emit_signal(
                     Option::<&str>::None,
@@ -1061,13 +1118,13 @@ fn install_listeners(connection: &Connection) {
     });
 }
 
-/// Emits `RuntimeStatus` whenever umu/winetricks readiness changes, until both
-/// are ready: the downloads are what change it, and once both are in place
-/// polling on would only repeat the `PATH` scans.
+/// Emits `RuntimeStatus` whenever umu/winetricks readiness changes, waiting on
+/// download completion notifications instead of polling PATH in a loop.
 fn spawn_runtime_status_watcher(connection: Connection) {
     spawn_supervised("runtime-status-watcher", async move {
         let mut last: Option<RuntimeReadiness> = None;
         loop {
+            let notified = leyen_core::runtime::umu::runtime_status_notify().notified();
             let now = current_runtime_readiness().await;
             let changed = match last {
                 Some(prev) => {
@@ -1090,38 +1147,48 @@ fn spawn_runtime_status_watcher(connection: Connection) {
                 }
                 last = Some(now);
             }
-            if now.umu_ready && now.winetricks_ready {
+            if (now.umu_ready && now.winetricks_ready)
+                || !leyen_core::runtime::umu::downloads_in_progress()
+            {
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            notified.await;
         }
     });
 }
 
 /// Requests shutdown when no game runs, no work is in flight and no request
-/// has arrived for `IDLE_EXIT_SECONDS`. The daemon must outlive any running
-/// game (it owns output capture + playtime finalize), so `is_any_game_running`
-/// gates the timer, and so does a program running in a prefix (it keeps the
-/// prefix in use); `ACTIVE_WORK` gates it for game-less work (dependency jobs,
-/// deferred launches, in-flight method calls).
+/// has arrived for `IDLE_EXIT_SECONDS`. Parks on `idle_notify()` while busy and
+/// sleeps directly to the deadline when idle so there are zero periodic wakeups.
 fn spawn_idle_exit(last_activity: Arc<Mutex<Instant>>, shutdown: Arc<tokio::sync::Notify>) {
     spawn_supervised("idle-exit", async move {
+        let timeout = Duration::from_secs(IDLE_EXIT_SECONDS);
         loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            let notified = idle_notify().notified();
             if leyen_core::launch::is_any_game_running()
                 || leyen_core::prefix_tool::any_running()
                 || ACTIVE_WORK.load(Ordering::SeqCst) > 0
             {
+                notified.await;
                 continue;
             }
             let idle = last_activity
                 .lock()
                 .map(|t| t.elapsed())
                 .unwrap_or_default();
-            if idle >= Duration::from_secs(IDLE_EXIT_SECONDS) {
+            let Some(remaining) = timeout.checked_sub(idle) else {
                 info!("leyend: idle for {}s, exiting", idle.as_secs());
                 shutdown.notify_one();
                 return;
+            };
+            if remaining.is_zero() {
+                info!("leyend: idle for {}s, exiting", idle.as_secs());
+                shutdown.notify_one();
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {}
+                _ = notified => {}
             }
         }
     });

@@ -2,8 +2,8 @@ use log::{info, warn};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 // Pure path + availability helpers live in `leyen-model::runtime` so clients can
@@ -51,6 +51,18 @@ pub static WINETRICKS_DOWNLOAD_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// `true` while the background winetricks download thread is actively running.
 pub static WINETRICKS_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+static RUNTIME_STATUS_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+pub fn runtime_status_notify() -> &'static tokio::sync::Notify {
+    RUNTIME_STATUS_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+pub fn downloads_in_progress() -> bool {
+    UMU_DOWNLOADING.load(Ordering::Relaxed)
+        || UMU_UPDATING.load(Ordering::Relaxed)
+        || WINETRICKS_DOWNLOADING.load(Ordering::Relaxed)
+}
 
 /// Claims a one-shot download: `true` for exactly one caller until the attempt
 /// fails (`started` is then reset so a later start can retry). `downloading`
@@ -270,6 +282,7 @@ pub async fn check_or_install_umu() {
             UMU_DOWNLOAD_STARTED.store(false, Ordering::Relaxed);
         }
         downloading.store(false, Ordering::Relaxed);
+        runtime_status_notify().notify_waiters();
     });
 }
 
@@ -322,6 +335,7 @@ pub async fn check_or_install_winetricks() {
             WINETRICKS_DOWNLOAD_STARTED.store(false, Ordering::Relaxed);
         }
         WINETRICKS_DOWNLOADING.store(false, Ordering::Relaxed);
+        runtime_status_notify().notify_waiters();
     });
 }
 

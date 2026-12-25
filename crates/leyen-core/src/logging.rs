@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -71,7 +71,7 @@ fn log_path() -> PathBuf {
 
 /// Opens the log for appending, created readable by you alone: it holds every
 /// launch command, with the environment set in the launch arguments.
-fn open_log_file(path: &Path) -> Option<File> {
+fn open_log_file(path: &Path) -> Option<BufWriter<File>> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .create(true)
@@ -79,6 +79,7 @@ fn open_log_file(path: &Path) -> Option<File> {
         .mode(0o600)
         .open(path)
         .ok()
+        .map(BufWriter::new)
 }
 
 /// Sends `entry` on `tx` without blocking. A log call happens on arbitrary
@@ -227,6 +228,9 @@ pub fn init() -> Result<(), log::SetLoggerError> {
             lines_since_check += 1;
             if lines_since_check >= 100 {
                 lines_since_check = 0;
+                if let Some(ref mut f) = file {
+                    let _ = f.flush();
+                }
                 if let Ok(metadata) = fs::metadata(&path)
                     && metadata.len() > MAX_LOG_SIZE
                 {
@@ -249,21 +253,16 @@ pub fn init() -> Result<(), log::SetLoggerError> {
                 && let Ok(json) = serde_json::to_string(&entry)
             {
                 let _ = writeln!(f, "{}", json);
-                // Batched durability: fsync every 50 lines under load, and on
-                // queue quiescence (the recv timeout above). Syncing whenever
-                // the queue happened to be empty meant one fsync per line for
-                // any trickle of output, which stalled the writer until the
-                // channel filled and lines were dropped.
                 lines_since_sync += 1;
                 if lines_since_sync >= 50 {
-                    let _ = f.sync_all();
+                    let _ = f.flush();
                     lines_since_sync = 0;
                 }
             }
         }
-        // Channel closed (shutdown): make the tail durable before exiting.
         if let Some(ref mut f) = file {
-            let _ = f.sync_all();
+            let _ = f.flush();
+            let _ = f.get_ref().sync_all();
         }
     });
 
@@ -278,7 +277,7 @@ pub fn init() -> Result<(), log::SetLoggerError> {
 /// lines remain so an idle logger thread sleeps without periodic timer wakeups.
 fn recv_next_entry(
     rx: &Receiver<LogEntry>,
-    file: &mut Option<File>,
+    file: &mut Option<BufWriter<File>>,
     lines_since_sync: &mut usize,
 ) -> Option<LogEntry> {
     loop {
@@ -289,7 +288,7 @@ fn recv_next_entry(
             Ok(entry) => return Some(entry),
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(f) = file.as_mut() {
-                    let _ = f.sync_all();
+                    let _ = f.flush();
                 }
                 *lines_since_sync = 0;
             }

@@ -26,7 +26,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use leyen_model::models::SandboxFolder;
@@ -711,8 +711,81 @@ pub async fn confine_in_scope(
 /// install that starts with `createprefix` runs in one that does not exist yet.
 /// umu's folders are bound only if they exist, and without them what it downloads
 /// goes with the sandbox's home directory.
+/// Validates a prefix path before creating any directories on disk: rejects
+/// empty, relative, `..`, existing symlink/non-directory paths, and targets
+/// resolving into or containing protected system/Leyen folders.
+pub fn validate_prefix_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(tr!("prefix-path-required"));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(tr!("sandbox-path-not-absolute", path = raw));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(tr!("sandbox-folder-protected", path = raw));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(tr!("sandbox-path-not-folder", path = raw));
+    }
+
+    let mut ancestor = path;
+    let mut tail = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent;
+    }
+    let mut resolved = fs::canonicalize(ancestor).map_err(|e| {
+        tr!(
+            "sandbox-folder-cannot-use",
+            path = raw,
+            error = e.to_string()
+        )
+    })?;
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+
+    let system_forbidden = [
+        "/boot", "/dev", "/etc", "/nix", "/proc", "/root", "/run", "/sys", "/usr",
+    ];
+    let inside_system = system_forbidden
+        .iter()
+        .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| PathBuf::from(folder)))
+        .any(|folder| resolved.starts_with(folder));
+    let inside_leyen = leyen_folders()
+        .iter()
+        .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.clone()))
+        .any(|folder| resolved.starts_with(folder));
+    if inside_system || inside_leyen {
+        return Err(tr!("sandbox-folder-protected", path = raw));
+    }
+    for forbidden in forbidden_folders() {
+        if forbidden == resolved {
+            return Err(tr!("sandbox-folder-protected", path = raw));
+        }
+        if forbidden.starts_with(&resolved) {
+            return Err(tr!(
+                "sandbox-folder-holds-protected",
+                path = raw,
+                protected = forbidden.display().to_string()
+            ));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
 fn prepare_directories(request: &SandboxRequest, host: &HostLayout) -> Result<(), String> {
-    let prefix = Path::new(&request.prefix_path);
+    let prefix = validate_prefix_path(&request.prefix_path)?;
     let failed = |directory: &Path, e: std::io::Error| {
         tr!(
             "sandbox-dir-prepare-failed",
@@ -720,9 +793,7 @@ fn prepare_directories(request: &SandboxRequest, host: &HostLayout) -> Result<()
             error = e.to_string()
         )
     };
-    if prefix.is_absolute() {
-        fs::create_dir_all(prefix).map_err(|e| failed(prefix, e))?;
-    }
+    fs::create_dir_all(&prefix).map_err(|e| failed(&prefix, e))?;
     // Bound read-write like the game's own folder, so held to the same rule.
     check_folder(&SandboxFolder {
         path: request.prefix_path.clone(),

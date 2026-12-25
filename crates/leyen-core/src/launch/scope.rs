@@ -18,6 +18,36 @@ use super::{RunningGameSession, prefix_folder};
 /// the blocking pool so every game action hangs. A timed-out call is killed and
 /// reported as failure — the periodic monitor retries.
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Upper bound on a single `systemctl show --value` reply (such as a cgroup
+/// path), preventing a runaway child from allocating unbounded memory.
+pub(super) const MAX_SYSTEMCTL_PROPERTY_BYTES: usize = 64 * 1024;
+/// Upper bound on `systemctl list-units` output, large enough for thousands of
+/// active units while bounding memory before parsing.
+pub(super) const MAX_SYSTEMCTL_UNITS_BYTES: usize = 1024 * 1024;
+/// Upper bound on `/proc/PID/cmdline` and `/proc/PID/environ` reads.
+const MAX_PROC_READ_BYTES: usize = 1024 * 1024;
+
+/// Reads UTF-8 output from `reader` up to `max_bytes`; returns `None` if the
+/// stream exceeds `max_bytes`, fails to read, or is not valid UTF-8.
+pub(super) fn read_bounded_utf8(reader: impl Read, max_bytes: usize) -> Option<String> {
+    let bytes = read_bounded_bytes(reader, max_bytes)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn read_bounded_bytes(reader: impl Read, max_bytes: usize) -> Option<Vec<u8>> {
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    reader.take(cap).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_bounded_file(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    read_bounded_bytes(file, max_bytes)
+}
 
 /// Waits for `child` up to `timeout`, killing it (and reaping) on expiry.
 /// Returns the exit status, or `None` if it had to be killed or wait failed.
@@ -126,8 +156,7 @@ pub(crate) fn systemctl_show_property(unit: &str, property: &str) -> Option<Stri
     if !status.success() {
         return None;
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let out = read_bounded_utf8(child.stdout.take()?, MAX_SYSTEMCTL_PROPERTY_BYTES)?;
     let value = out.trim().to_string();
     (!value.is_empty()).then_some(value)
 }
@@ -152,8 +181,7 @@ pub(crate) fn active_units(pattern: &str) -> Option<Vec<String>> {
     if !wait_with_timeout(&mut child, SYSTEMCTL_TIMEOUT)?.success() {
         return None;
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let out = read_bounded_utf8(child.stdout.take()?, MAX_SYSTEMCTL_UNITS_BYTES)?;
     Some(
         out.lines()
             .filter_map(|line| line.split_whitespace().next())
@@ -367,7 +395,7 @@ pub(super) type PidUniverse = HashMap<u32, Process>;
 
 /// Blocking read of `/proc/PID/cmdline` → space-joined, lowercased, collapsed.
 fn read_process_cmdline_blocking(pid: u32) -> Option<String> {
-    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let raw = read_bounded_file(&format!("/proc/{pid}/cmdline"), MAX_PROC_READ_BYTES)?;
     if raw.is_empty() {
         return None;
     }
@@ -381,7 +409,7 @@ fn read_process_cmdline_blocking(pid: u32) -> Option<String> {
 
 /// Blocking read of the `GAMEID` variable from `/proc/PID/environ`.
 fn read_process_game_id_blocking(pid: u32) -> Option<String> {
-    let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let raw = read_bounded_file(&format!("/proc/{pid}/environ"), MAX_PROC_READ_BYTES)?;
     raw.split(|b| *b == 0)
         .find_map(|entry| entry.strip_prefix(b"GAMEID="))
         .map(|value| String::from_utf8_lossy(value).into_owned())

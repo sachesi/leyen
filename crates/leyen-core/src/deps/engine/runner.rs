@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -20,6 +20,9 @@ use super::snapshot::{
 pub(super) const COMMAND_TIMEOUT_SECS: u64 = 600;
 /// How many lines of a failed command's error output go into its message.
 const STDERR_TAIL_LINES: usize = 10;
+/// Maximum bytes retained per stderr line so a single runaway line from an
+/// installer cannot allocate unbounded memory.
+const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 /// How long a stopped command gets to end after SIGTERM, and again after SIGKILL.
 const POST_KILL_WAIT: Duration = Duration::from_secs(5);
 
@@ -230,20 +233,10 @@ async fn run_umu_command_inner(
     let stderr = child.stderr.take();
     let wait_fut = async move {
         let collect = async {
-            let mut collected = Vec::new();
-            let Some(stderr) = stderr else {
-                return collected;
-            };
-            let mut lines =
-                tokio::io::AsyncBufReadExt::split(tokio::io::BufReader::new(stderr), b'\n');
-            while let Ok(Some(line)) = lines.next_segment().await {
-                if let Some(on_line) = &on_line {
-                    on_line(&String::from_utf8_lossy(&line));
-                }
-                collected.extend_from_slice(&line);
-                collected.push(b'\n');
+            match stderr {
+                Some(stderr) => collect_bounded_stderr(stderr, on_line.as_ref()).await,
+                None => Vec::new(),
             }
-            collected
         };
         // The output ends once every holder of the pipe is gone, which is every
         // process in the scope.
@@ -303,6 +296,78 @@ async fn signal_scope(unit: &str, command: Option<&std::os::fd::OwnedFd>, signal
         crate::launch::systemctl(&["kill", &format!("--signal={name}"), &unit])
     })
     .await;
+}
+
+/// Streams `reader` line-by-line, invoking `on_line` and retaining only the
+/// last `STDERR_TAIL_LINES` non-empty lines capped at `MAX_STDERR_LINE_BYTES`
+/// each so chatty installers cannot grow daemon memory without bound.
+pub(super) async fn collect_bounded_stderr<R>(reader: R, on_line: Option<&LineWatcher>) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut tail: VecDeque<Vec<u8>> = VecDeque::with_capacity(STDERR_TAIL_LINES);
+    let mut line = Vec::new();
+
+    while read_bounded_line(&mut reader, &mut line).await {
+        if let Some(on_line) = on_line {
+            on_line(&String::from_utf8_lossy(&line));
+        }
+        if !line.iter().all(|b| b.is_ascii_whitespace()) {
+            if tail.len() == STDERR_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line.clone());
+        }
+    }
+
+    flatten_stderr_tail(tail)
+}
+
+async fn read_bounded_line<R>(reader: &mut tokio::io::BufReader<R>, line: &mut Vec<u8>) -> bool
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+
+    line.clear();
+    let mut saw_any = false;
+    loop {
+        let Ok(buf) = reader.fill_buf().await else {
+            return false;
+        };
+        if buf.is_empty() {
+            return saw_any;
+        }
+        saw_any = true;
+        let (take, saw_newline) = match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (buf.len(), false),
+        };
+        let payload = if saw_newline {
+            &buf[..take - 1]
+        } else {
+            &buf[..take]
+        };
+        let room = MAX_STDERR_LINE_BYTES.saturating_sub(line.len());
+        if room > 0 {
+            line.extend_from_slice(&payload[..payload.len().min(room)]);
+        }
+        reader.consume(take);
+        if saw_newline {
+            return true;
+        }
+    }
+}
+
+fn flatten_stderr_tail(tail: VecDeque<Vec<u8>>) -> Vec<u8> {
+    let total: usize = tail.iter().map(|line| line.len() + 1).sum();
+    let mut out = Vec::with_capacity(total);
+    for line in tail {
+        out.extend_from_slice(&line);
+        out.push(b'\n');
+    }
+    out
 }
 
 /// The last lines of a command's error output, enough to say why it failed

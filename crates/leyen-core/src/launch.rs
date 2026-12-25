@@ -39,7 +39,7 @@ use registry::{
 #[cfg(test)]
 use scope::{
     PidUniverse, ProcInfo, Process, active_from_exit_code, cgroup_within, process_kind,
-    signal_pid_in_cgroups,
+    read_bounded_utf8, signal_pid_in_cgroups,
 };
 #[cfg(test)]
 use spawn::MAX_OUTPUT_LINE;

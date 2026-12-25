@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use leyen_model::library::{LibraryError, find_game_mut, flatten_games};
+use leyen_model::library::{LibraryError, find_game_mut, flatten_games, iter_games};
 use leyen_model::models::{GAMES_CONFIG_VERSION, GamesConfig, LibraryItem};
 use leyen_model::paths::{FlockGuard, get_config_path};
 
@@ -175,16 +175,15 @@ fn merge_authoritative_fields(
     mut incoming: Vec<LibraryItem>,
     current: &[LibraryItem],
 ) -> Vec<LibraryItem> {
-    let authoritative: HashMap<String, (u64, u64, u64, String)> = flatten_games(current)
-        .into_iter()
+    let authoritative: HashMap<&str, (u64, u64, u64, &str)> = iter_games(current)
         .map(|g| {
             (
-                g.id,
+                g.id.as_str(),
                 (
                     g.playtime_seconds,
                     g.last_played_epoch_seconds,
                     g.last_run_duration_seconds,
-                    g.last_run_status,
+                    g.last_run_status.as_str(),
                 ),
             )
         })
@@ -205,15 +204,16 @@ fn merge_authoritative_fields(
 
 fn apply_authoritative(
     game: &mut leyen_model::models::Game,
-    authoritative: &HashMap<String, (u64, u64, u64, String)>,
+    authoritative: &HashMap<&str, (u64, u64, u64, &str)>,
 ) {
-    if let Some((playtime, last_played, last_run_duration, last_run_status)) =
-        authoritative.get(&game.id)
+    if let Some(&(playtime, last_played, last_run_duration, last_run_status)) =
+        authoritative.get(game.id.as_str())
     {
-        game.playtime_seconds = *playtime;
-        game.last_played_epoch_seconds = *last_played;
-        game.last_run_duration_seconds = *last_run_duration;
-        game.last_run_status = last_run_status.clone();
+        game.playtime_seconds = playtime;
+        game.last_played_epoch_seconds = last_played;
+        game.last_run_duration_seconds = last_run_duration;
+        game.last_run_status.clear();
+        game.last_run_status.push_str(last_run_status);
     }
 }
 

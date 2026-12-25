@@ -1,3 +1,4 @@
+mod registry;
 mod runner;
 mod snapshot;
 mod steps;
@@ -27,23 +28,22 @@ use super::DepError;
 use super::recipes::get_dep_steps;
 use super::state::{remove_installed_dep, upsert_installed_dep};
 
+use registry::{bundles_among, remove_dll_overrides, run_uninstallers, unregister_dlls};
 use runner::{LineWatcher, check_proton, record_pending, run_umu_command_watched, stderr_tail};
 pub(super) use runner::{configure_umu_command_async, run_umu_command};
 pub use runner::{roll_back_interrupted_installs, stop_orphaned_jobs};
 use snapshot::{
-    CleanupAction, build_cleanup_actions, bundles_among, diff_snapshots, forget_winetricks_verb,
-    overrides_to_remove, remove_created_files, remove_dll_overrides, run_uninstallers,
-    snapshot_prefix, unregister_dlls, verbs_to_forget,
+    CleanupAction, build_cleanup_actions, diff_snapshots, forget_winetricks_verb,
+    overrides_to_remove, remove_created_files, snapshot_prefix, verbs_to_forget,
 };
 pub use steps::{DepStep, DepStepAction, StepChanges, VerifyAction, execute_dep_step};
 
 #[cfg(test)]
+use registry::{dll_overrides, uninstall_entries, windows_command};
+#[cfg(test)]
 use runner::collect_bounded_stderr;
 #[cfg(test)]
-use snapshot::{
-    FileFingerprint, PrefixSnapshot, dll_overrides, uninstall_entries, windows_command,
-    winetricks_known_dll_overrides,
-};
+use snapshot::{FileFingerprint, PrefixSnapshot, winetricks_known_dll_overrides};
 
 /// Prefixes with a dependency install/uninstall in progress. Prevents two
 /// concurrent operations on the same prefix (e.g. the deps page opened from both

@@ -1,42 +1,72 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use leyen_model::models::SandboxFolder;
 use leyen_model::paths::{get_config_dir, get_data_dir};
 
 use super::{HostLayout, SandboxError, SandboxRequest, Share};
 
-/// Folders that are never shared, whatever the settings say, resolved like the
-/// folder they are compared with: `/home` is a symlink on some systems. It is on
-/// the list in its own right, not only as the parent of `$HOME`: a daemon whose
-/// home is elsewhere would otherwise hand a game everyone's home directory.
-fn forbidden_folders() -> Vec<PathBuf> {
-    let mut forbidden: Vec<PathBuf> = [
-        "/", "/boot", "/dev", "/etc", "/home", "/nix", "/proc", "/root", "/run", "/sys", "/usr",
-        "/var",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .collect();
-    if let Ok(home) = std::env::var("HOME") {
-        forbidden.push(PathBuf::from(home));
-    }
-    forbidden.extend(leyen_folders());
-    forbidden
-        .into_iter()
-        .map(|path| fs::canonicalize(&path).unwrap_or(path))
+fn static_forbidden_roots() -> &'static [PathBuf] {
+    static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        [
+            "/", "/boot", "/dev", "/etc", "/home", "/nix", "/proc", "/root", "/run", "/sys",
+            "/usr", "/var",
+        ]
+        .iter()
+        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))
         .collect()
+    })
 }
 
-/// Leyen's configuration and the launcher it installed: what Leyen runs next.
-/// Nothing inside them is shared either.
-fn leyen_folders() -> [PathBuf; 2] {
-    [get_config_dir(), get_data_dir().join("core")]
+fn static_system_forbidden() -> &'static [PathBuf] {
+    static SYSTEM: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    SYSTEM.get_or_init(|| {
+        [
+            "/boot", "/dev", "/etc", "/nix", "/proc", "/root", "/run", "/sys", "/usr",
+        ]
+        .iter()
+        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))
+        .collect()
+    })
 }
 
-/// Refuses a folder that is, or holds, one of [`forbidden_folders`]. The path is
-/// resolved first, so a symlink cannot stand in for a folder refused by name.
+struct DynamicForbidden {
+    home: Option<PathBuf>,
+    leyen: [PathBuf; 2],
+}
+
+impl DynamicForbidden {
+    fn resolve() -> Self {
+        let home = std::env::var("HOME")
+            .ok()
+            .map(|p| fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)));
+        let leyen = [get_config_dir(), get_data_dir().join("core")]
+            .map(|p| fs::canonicalize(&p).unwrap_or(p));
+        Self { home, leyen }
+    }
+
+    fn iter_all(&self) -> impl Iterator<Item = &PathBuf> {
+        static_forbidden_roots()
+            .iter()
+            .chain(self.home.iter())
+            .chain(self.leyen.iter())
+    }
+}
+
+/// Refuses a folder that is, or holds, one of the forbidden system, home, or
+/// Leyen folders. The path is resolved first, so a symlink cannot stand in for
+/// a folder refused by name.
 pub fn check_folder(folder: &SandboxFolder) -> Result<Share, SandboxError> {
+    let dynamic = DynamicForbidden::resolve();
+    check_folder_with(folder, &dynamic)
+}
+
+fn check_folder_with(
+    folder: &SandboxFolder,
+    dynamic: &DynamicForbidden,
+) -> Result<Share, SandboxError> {
     let path = Path::new(folder.path.trim());
     if !path.is_absolute() {
         return Err(SandboxError::PathNotAbsolute(folder.path.clone()));
@@ -48,12 +78,11 @@ pub fn check_folder(folder: &SandboxFolder) -> Result<Share, SandboxError> {
     if !resolved.is_dir() {
         return Err(SandboxError::PathNotFolder(folder.path.clone()));
     }
-    let inside_leyen = leyen_folders()
-        .iter()
-        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
-        .any(|path| resolved.starts_with(path));
-    for forbidden in forbidden_folders() {
-        if forbidden == resolved || inside_leyen {
+    if dynamic.leyen.iter().any(|p| resolved.starts_with(p)) {
+        return Err(SandboxError::FolderProtected(folder.path.clone()));
+    }
+    for forbidden in dynamic.iter_all() {
+        if *forbidden == resolved {
             return Err(SandboxError::FolderProtected(folder.path.clone()));
         }
         if forbidden.starts_with(&resolved) {
@@ -74,8 +103,12 @@ pub fn check_folder(folder: &SandboxFolder) -> Result<Share, SandboxError> {
 pub fn shares_from(folders: &[SandboxFolder]) -> (Vec<Share>, Vec<SandboxError>) {
     let mut shares = Vec::new();
     let mut refused = Vec::new();
+    if folders.is_empty() {
+        return (shares, refused);
+    }
+    let dynamic = DynamicForbidden::resolve();
     for folder in folders {
-        match check_folder(folder) {
+        match check_folder_with(folder, &dynamic) {
             Ok(share) => shares.push(share),
             Err(reason) => refused.push(reason),
         }
@@ -124,22 +157,19 @@ pub fn validate_prefix_path(raw: &str) -> Result<PathBuf, SandboxError> {
         resolved.push(segment);
     }
 
-    let system_forbidden = [
-        "/boot", "/dev", "/etc", "/nix", "/proc", "/root", "/run", "/sys", "/usr",
-    ];
-    let inside_system = system_forbidden
+    let dynamic = DynamicForbidden::resolve();
+    let inside_system = static_system_forbidden()
         .iter()
-        .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| PathBuf::from(folder)))
         .any(|folder| resolved.starts_with(folder));
-    let inside_leyen = leyen_folders()
+    let inside_leyen = dynamic
+        .leyen
         .iter()
-        .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.clone()))
         .any(|folder| resolved.starts_with(folder));
     if inside_system || inside_leyen {
         return Err(SandboxError::FolderProtected(raw.to_string()));
     }
-    for forbidden in forbidden_folders() {
-        if forbidden == resolved {
+    for forbidden in dynamic.iter_all() {
+        if *forbidden == resolved {
             return Err(SandboxError::FolderProtected(raw.to_string()));
         }
         if forbidden.starts_with(&resolved) {

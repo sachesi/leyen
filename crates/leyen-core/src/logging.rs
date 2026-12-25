@@ -250,9 +250,9 @@ pub fn init() -> Result<(), log::SetLoggerError> {
             }
 
             if let Some(ref mut f) = file
-                && let Ok(json) = serde_json::to_string(&entry)
+                && serde_json::to_writer(&mut *f, &entry).is_ok()
             {
-                let _ = writeln!(f, "{}", json);
+                let _ = f.write_all(b"\n");
                 lines_since_sync += 1;
                 if lines_since_sync >= 50 {
                     let _ = f.flush();

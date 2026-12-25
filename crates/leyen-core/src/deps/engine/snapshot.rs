@@ -1,19 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::UNIX_EPOCH;
 
 use leyen_model::deps::{InstalledDependency, PrefixDependencyState};
 use log::info;
-use tokio::process::Command as AsyncCommand;
 
 use crate::deps::DepError;
 use crate::deps::recipes::get_dep_steps;
-use crate::runtime::umu::get_umu_run_path;
 
-use super::runner::{configure_umu_command_async, run_umu_command};
+use super::registry::{dll_overrides, uninstall_entries};
 use super::steps::{DepStepAction, StepChanges};
 
 #[derive(Default)]
@@ -25,15 +21,6 @@ pub(super) struct PrefixSnapshot {
     pub(super) dll_overrides: BTreeSet<String>,
     pub(super) winetricks_verbs: BTreeSet<String>,
     pub(super) uninstall_entries: BTreeSet<String>,
-}
-
-/// A program registered for removal under `HKLM\...\Uninstall`.
-pub(super) struct UninstallEntry {
-    pub(super) name: String,
-    /// The command that removes it without asking, as Windows runs it.
-    pub(super) quiet_command: Option<String>,
-    /// Whether Windows Installer installed it, so `msiexec /x` removes it.
-    pub(super) msi: bool,
 }
 
 /// File signature: (len, mtime). May miss same-size+same-mtime in-place edits.
@@ -48,25 +35,6 @@ pub(super) enum CleanupAction {
     RemoveDllOverrides(Vec<String>),
     UnregisterDlls(Vec<String>),
     RemoveCreatedFiles(Vec<String>),
-}
-
-/// The DLL overrides set in the prefix's registry, by name as Wine stores them.
-pub(super) fn dll_overrides(prefix_path: &str) -> BTreeSet<String> {
-    let text = fs::read_to_string(Path::new(prefix_path).join("user.reg")).unwrap_or_default();
-    let mut in_section = false;
-    let mut names = BTreeSet::new();
-    for line in text.lines() {
-        if line.starts_with('[') {
-            in_section = line.starts_with("[Software\\\\Wine\\\\DllOverrides]");
-        } else if in_section
-            && let Some((name, _)) = line
-                .strip_prefix('"')
-                .and_then(|rest| rest.split_once("\"="))
-        {
-            names.insert(name.to_string());
-        }
-    }
-    names
 }
 
 /// The verbs `$WINEPREFIX/winetricks.log` lists.
@@ -123,7 +91,8 @@ pub(super) fn snapshot_prefix(prefix_path: &str) -> Result<PrefixSnapshot, DepEr
         uninstall_entries: uninstall_entries(prefix_path).into_keys().collect(),
         ..PrefixSnapshot::default()
     };
-    collect_snapshot(root, root, &mut snapshot)?;
+    let mut relative = String::new();
+    collect_snapshot(root, root, &mut relative, &mut snapshot)?;
     info!(
         "[dep] Snapshot: {} files in {}",
         snapshot.files.len(),
@@ -155,9 +124,31 @@ fn proton_files(root: &Path) -> HashSet<String> {
     files
 }
 
+fn is_skipped_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("temp")
+        || name.eq_ignore_ascii_case("tmp")
+        || name.eq_ignore_ascii_case("cache")
+        || name.eq_ignore_ascii_case("prefetch")
+}
+
+fn is_volatile_file_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let ends_with_ci = |suffix: &[u8]| {
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    ends_with_ci(b".log")
+        || ends_with_ci(b".tmp")
+        || name.eq_ignore_ascii_case("system.reg")
+        || name.eq_ignore_ascii_case("user.reg")
+        || name.eq_ignore_ascii_case("userdef.reg")
+        || name.eq_ignore_ascii_case(".update-timestamp")
+}
+
 fn collect_snapshot(
     root: &Path,
     current: &Path,
+    relative: &mut String,
     snapshot: &mut PrefixSnapshot,
 ) -> Result<(), DepError> {
     let entries = fs::read_dir(current).map_err(|source| DepError::PrefixDirRead {
@@ -167,107 +158,131 @@ fn collect_snapshot(
 
     for entry in entries {
         let entry = entry.map_err(DepError::PrefixDirEntry)?;
-        let path = entry.path();
+        let file_name = entry.file_name();
+        let name_str = file_name.to_str();
 
         // Skip dosdevices to avoid redundant scanning and infinite loops (symlink cycles)
-        if path.file_name().is_some_and(|n| n == "dosdevices") {
+        if file_name == "dosdevices" {
+            continue;
+        }
+        if current == root && file_name == ".leyen" {
+            continue;
+        }
+        if name_str.is_some_and(is_skipped_dir_name) {
             continue;
         }
 
-        // The sandbox's own directory in the prefix: caches, nothing a
-        // dependency installs.
-        if current == root && path.file_name().is_some_and(|n| n == ".leyen") {
-            continue;
-        }
-
-        // Skip temp/cache directories irrelevant to dependency state
-        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            let lower = n.to_ascii_lowercase();
-            matches!(lower.as_str(), "temp" | "tmp" | "cache" | "prefetch")
-        }) {
-            continue;
-        }
-
-        // Wine may still be tearing down temp files while we scan: an entry
-        // that vanished between `read_dir` and `stat` is simply not there.
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(DepError::PrefixMetadata { path, source });
-            }
+            Err(source) => return Err(DepError::PrefixMetadata { path, source }),
         };
 
-        if metadata.is_dir() {
-            collect_snapshot(root, &path, snapshot)?;
+        // Never follow symlinks: umu/Proton prefixes contain self-loops (`pfx -> .`),
+        // user-directory aliases, and links into `$HOME` that `remove_created_files`
+        // refuses to traverse.
+        if file_type.is_symlink() {
             continue;
         }
 
-        if !metadata.is_file() {
-            continue;
+        let base_len = relative.len();
+        if !relative.is_empty() {
+            relative.push('/');
+        }
+        match name_str {
+            Some(s) => relative.push_str(s),
+            None => relative.push_str(&file_name.to_string_lossy()),
         }
 
-        // Skip volatile bookkeeping that changes on every Wine run and is not
-        // meaningful dependency state (registry hives are tracked via overrides).
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".log")
-                || lower.ends_with(".tmp")
-                || matches!(
-                    lower.as_str(),
-                    "system.reg" | "user.reg" | "userdef.reg" | ".update-timestamp"
-                )
-            {
-                continue;
+        if file_type.is_dir() {
+            collect_snapshot(root, &path, relative, snapshot)?;
+        } else if file_type.is_file() && !name_str.is_some_and(is_volatile_file_name) {
+            match entry.metadata() {
+                Ok(metadata) => record_snapshot_file(name_str, &metadata, relative, snapshot),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(DepError::PrefixMetadata { path, source }),
             }
         }
-
-        if let Some(relative) = path_to_prefix_relative(root, &path) {
-            snapshot.files.insert(
-                relative,
-                FileFingerprint {
-                    len: metadata.len(),
-                    modified_epoch_seconds: metadata
-                        .modified()
-                        .ok()
-                        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-                        .map(|value| value.as_secs())
-                        .unwrap_or(0),
-                },
-            );
-        }
+        relative.truncate(base_len);
     }
 
     Ok(())
 }
 
+fn record_snapshot_file(
+    name_str: Option<&str>,
+    metadata: &fs::Metadata,
+    relative: &str,
+    snapshot: &mut PrefixSnapshot,
+) {
+    if name_str.is_some_and(is_volatile_file_name) || relative.is_empty() {
+        return;
+    }
+    snapshot.files.insert(
+        relative.to_string(),
+        FileFingerprint {
+            len: metadata.len(),
+            modified_epoch_seconds: metadata
+                .modified()
+                .ok()
+                .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+                .map(|value| value.as_secs())
+                .unwrap_or(0),
+        },
+    );
+}
+
 pub(super) fn diff_snapshots(before: &PrefixSnapshot, after: &PrefixSnapshot) -> StepChanges {
     let mut changes = StepChanges::default();
+    let mut before_iter = before.files.iter().peekable();
+    let mut after_iter = after.files.iter().peekable();
 
-    for (path, fingerprint) in &after.files {
-        let proton = before.proton_files.contains(path) || after.proton_files.contains(path);
-        match before.files.get(path) {
-            // Removing one of Proton's files would break the prefix.
-            None if proton => {}
-            None => changes.created_files.push(path.clone()),
-            // Proton copies its files again with every run; a component that
-            // replaced one changed its size.
-            Some(previous) if proton && previous.len == fingerprint.len => {}
-            Some(previous) if previous != fingerprint => changes.touched_existing_files = true,
-            _ => {}
+    while let (Some(&(b_path, b_fp)), Some(&(a_path, a_fp))) =
+        (before_iter.peek(), after_iter.peek())
+    {
+        match b_path.cmp(a_path) {
+            std::cmp::Ordering::Equal => {
+                if b_fp != a_fp {
+                    let proton =
+                        before.proton_files.contains(a_path) || after.proton_files.contains(a_path);
+                    if !proton || b_fp.len != a_fp.len {
+                        changes.touched_existing_files = true;
+                    }
+                }
+                before_iter.next();
+                after_iter.next();
+            }
+            std::cmp::Ordering::Less => {
+                if !before.proton_files.contains(b_path) {
+                    changes.touched_existing_files = true;
+                }
+                before_iter.next();
+            }
+            std::cmp::Ordering::Greater => {
+                let proton =
+                    before.proton_files.contains(a_path) || after.proton_files.contains(a_path);
+                if !proton {
+                    changes.created_files.push(a_path.clone());
+                }
+                after_iter.next();
+            }
         }
     }
 
-    if before
-        .files
-        .keys()
-        .any(|path| !after.files.contains_key(path) && !before.proton_files.contains(path))
-    {
-        changes.touched_existing_files = true;
+    for (b_path, _) in before_iter {
+        if !before.proton_files.contains(b_path) {
+            changes.touched_existing_files = true;
+            break;
+        }
+    }
+    for (a_path, _) in after_iter {
+        let proton = before.proton_files.contains(a_path) || after.proton_files.contains(a_path);
+        if !proton {
+            changes.created_files.push(a_path.clone());
+        }
     }
 
-    changes.created_files.sort();
-    changes.created_files.dedup();
     // An override that was there before stays: it is not this component's.
     changes.dll_overrides = after
         .dll_overrides
@@ -304,19 +319,6 @@ pub(super) fn winetricks_known_dll_overrides(verb: &str) -> Vec<String> {
         _ => Vec::new(),
     };
     dlls.into_iter().map(|dll| format!("*{dll}")).collect()
-}
-
-fn path_to_prefix_relative(prefix_root: &Path, path: &Path) -> Option<String> {
-    path.strip_prefix(prefix_root)
-        .ok()
-        .map(|relative| {
-            relative
-                .components()
-                .map(|component| component.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .filter(|relative| !relative.is_empty())
 }
 
 /// The DLL overrides of `dep_id` that no other installed component set too:
@@ -421,274 +423,11 @@ pub(super) fn build_cleanup_actions(
     actions
 }
 
-pub(super) async fn remove_dll_overrides(
-    prefix_path: &str,
-    proton_path: &str,
-    cache_dir: &str,
-    dlls: &[String],
-    cancel: Arc<AtomicBool>,
-) -> Result<(), DepError> {
-    write_dll_overrides(prefix_path, proton_path, cache_dir, dlls, None, cancel).await
-}
-
-/// Sets (`Some(value)`) or deletes (`None`) `HKCU\Software\Wine\DllOverrides`
-/// entries for `dlls` through `regedit /S`.
-pub(super) async fn write_dll_overrides(
-    prefix_path: &str,
-    proton_path: &str,
-    cache_dir: &str,
-    dlls: &[String],
-    value: Option<&str>,
-    cancel: Arc<AtomicBool>,
-) -> Result<(), DepError> {
-    if dlls.is_empty() {
-        return Ok(());
-    }
-    tokio::fs::create_dir_all(cache_dir)
-        .await
-        .map_err(DepError::CacheDirCreate)?;
-
-    let reg_lines = dlls
-        .iter()
-        .map(|dll| match value {
-            Some(value) => format!("\"{}\"=\"{}\"", dll, value),
-            None => format!("\"{}\"=-", dll),
-        })
-        .collect::<Vec<_>>();
-    let reg_content = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n\
-         [HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\r\n\
-         {}\r\n",
-        reg_lines.join("\r\n")
-    );
-
-    // Unique per invocation: cache_dir is one global directory shared by every
-    // prefix, so a fixed name here would let concurrent uninstalls for
-    // different prefixes overwrite each other's file before regedit reads it.
-    let reg_path = Path::new(cache_dir).join(format!(
-        "dependency_overrides.{}.{}.reg",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    tokio::fs::write(&reg_path, reg_content)
-        .await
-        .map_err(DepError::DllOverrideWrite)?;
-
-    let mut cmd = AsyncCommand::new(get_umu_run_path());
-    configure_umu_command_async(&mut cmd, prefix_path, proton_path);
-    cmd.args(["regedit.exe", "/S"]);
-    cmd.arg(reg_path.as_os_str());
-
-    let what = if value.is_some() { "apply" } else { "remove" };
-    let result = run_umu_command(cmd, "regedit /S".to_string(), cancel).await;
-    let _ = tokio::fs::remove_file(&reg_path).await;
-    let output = result.map_err(|e| DepError::DllOverrideApply {
-        action: what,
-        detail: e.to_string(),
-    })?;
-    if !output.status.success() {
-        return Err(DepError::DllOverrideApply {
-            action: what,
-            detail: format!("regedit exited with status {}", output.status),
-        });
-    }
-    Ok(())
-}
-
-/// Removes the programs registered under `entries` the way Windows would: a
-/// program with a quiet uninstall command through it, which for an installer
-/// bundle also removes the Windows Installer packages it brought, and the rest
-/// of Windows Installer's own with `msiexec /x`. Deleting their files alone
-/// leaves them registered, and their installer then refuses to put them back.
-pub(super) async fn run_uninstallers(
-    prefix_path: &str,
-    proton_path: &str,
-    entries: &[String],
-    cancel: Arc<AtomicBool>,
-) -> Result<(), DepError> {
-    let registered = |prefix: String| async move {
-        tokio::task::spawn_blocking(move || uninstall_entries(&prefix))
-            .await
-            .map_err(DepError::Task)
-    };
-    for quiet in [true, false] {
-        let present = registered(prefix_path.to_string()).await?;
-        for key in entries {
-            let Some(entry) = present.get(key) else {
-                continue;
-            };
-            let mut cmd = AsyncCommand::new(get_umu_run_path());
-            configure_umu_command_async(&mut cmd, prefix_path, proton_path);
-            match (quiet, &entry.quiet_command) {
-                (true, Some(command)) => {
-                    let Some((program, args)) = windows_command(prefix_path, command) else {
-                        continue;
-                    };
-                    cmd.arg(program);
-                    cmd.args(args);
-                }
-                (false, _) if entry.msi => {
-                    let Some(code) = key.rsplit('\\').next() else {
-                        continue;
-                    };
-                    cmd.args(["msiexec.exe", "/x", code, "/qn"]);
-                }
-                _ => continue,
-            }
-            info!("[dep] Uninstalling '{}'", entry.name);
-            run_umu_command(cmd, format!("uninstall {}", entry.name), cancel.clone()).await?;
-        }
-    }
-    // Their exit status says little through umu-run; what is still registered
-    // says whether they went.
-    let present = registered(prefix_path.to_string()).await?;
-    let left: Vec<&str> = entries
-        .iter()
-        .filter_map(|key| present.get(key))
-        .map(|entry| entry.name.as_str())
-        .collect();
-    if left.is_empty() {
-        Ok(())
-    } else {
-        Err(DepError::UninstallerFailed(left.join(", ")))
-    }
-}
-
-/// The programs registered for removal in the prefix, by their key under
-/// `HKEY_LOCAL_MACHINE`, from `system.reg`, which Wine writes once a prefix's
-/// wineserver has exited.
-pub(super) fn uninstall_entries(prefix_path: &str) -> BTreeMap<String, UninstallEntry> {
-    const SUFFIX: &str = "\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\";
-    let text = fs::read(Path::new(prefix_path).join("system.reg"))
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
-    let mut entries = BTreeMap::new();
-    let mut current: Option<(String, UninstallEntry)> = None;
-    for line in text.lines() {
-        if let Some(header) = line.strip_prefix('[') {
-            entries.extend(current.take());
-            let Some((key, _)) = header.split_once(']') else {
-                continue;
-            };
-            let key = unescape_reg(key);
-            let Some((view, name)) = key.split_once(SUFFIX) else {
-                continue;
-            };
-            if (view == "Software" || view == "Software\\Wow6432Node") && !name.contains('\\') {
-                let entry = UninstallEntry {
-                    name: name.to_string(),
-                    quiet_command: None,
-                    msi: false,
-                };
-                current = Some((key.clone(), entry));
-            }
-        } else if let Some((_, entry)) = current.as_mut() {
-            if let Some(value) = line.strip_prefix("\"DisplayName\"=") {
-                entry.name = reg_string(value);
-            } else if let Some(value) = line.strip_prefix("\"QuietUninstallString\"=") {
-                entry.quiet_command = Some(reg_string(value));
-            } else if line == "\"WindowsInstaller\"=dword:00000001" {
-                entry.msi = true;
-            }
-        }
-    }
-    entries.extend(current);
-    entries
-}
-
-/// For a component recorded before its uninstall entries were: the programs
-/// whose quiet uninstaller is one of its files, an installer bundle in the
-/// package cache, which removes the packages it installed with it.
-pub(super) fn bundles_among(prefix_path: &str, created_files: &[String]) -> Vec<String> {
-    let root = Path::new(prefix_path);
-    let files: HashSet<PathBuf> = created_files.iter().map(|file| root.join(file)).collect();
-    uninstall_entries(prefix_path)
-        .into_iter()
-        .filter(|(_, entry)| {
-            entry
-                .quiet_command
-                .as_deref()
-                .and_then(|command| windows_command(prefix_path, command))
-                .is_some_and(|(program, _)| files.contains(&program))
-        })
-        .map(|(key, _)| key)
-        .collect()
-}
-
-/// A string value as `system.reg` writes it: quoted, escaped, and after a
-/// `str(n):` type tag when it is not a plain string.
-fn reg_string(value: &str) -> String {
-    let value = value
-        .strip_prefix("str(")
-        .and_then(|rest| rest.split_once("):"))
-        .map_or(value, |(_, rest)| rest);
-    unescape_reg(value.trim_matches('"'))
-}
-
-fn unescape_reg(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// A Windows command line on drive C: of the prefix, as the program's path in
-/// the prefix and its arguments.
-pub(super) fn windows_command(prefix_path: &str, command: &str) -> Option<(PathBuf, Vec<String>)> {
-    let command = command.trim();
-    let (program, args) = match command.strip_prefix('"') {
-        Some(rest) => rest.split_once('"')?,
-        None => command.split_once(' ').unwrap_or((command, "")),
-    };
-    let relative = program
-        .strip_prefix("C:\\")
-        .or_else(|| program.strip_prefix("c:\\"))?;
-    let path = Path::new(prefix_path)
-        .join("drive_c")
-        .join(relative.replace('\\', "/"));
-    Some((path, args.split_whitespace().map(str::to_string).collect()))
-}
-
-pub(super) async fn unregister_dlls(
-    prefix_path: &str,
-    proton_path: &str,
-    dlls: &[String],
-    cancel: Arc<AtomicBool>,
-) -> Result<(), DepError> {
-    for dll in dlls {
-        let mut cmd = AsyncCommand::new(get_umu_run_path());
-        configure_umu_command_async(&mut cmd, prefix_path, proton_path);
-        cmd.args(["regsvr32.exe", "/u", "/s", dll]);
-
-        let output = run_umu_command(cmd, format!("regsvr32 /u {}", dll), cancel.clone())
-            .await
-            .map_err(|e| DepError::UnregisterDllFailed {
-                dll: dll.clone(),
-                detail: e.to_string(),
-            })?;
-        if !output.status.success() {
-            return Err(DepError::UnregisterDllFailed {
-                dll: dll.clone(),
-                detail: format!("regsvr32 exited with status {}", output.status),
-            });
-        }
-    }
-
-    Ok(())
-}
-
 pub(super) fn remove_created_files(prefix_path: &str, files: &[String]) -> Result<(), DepError> {
     let prefix_root = Path::new(prefix_path);
     let mut files = files.to_vec();
     files.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
 
     for relative in &files {
         // Tracked paths come from a state file inside the prefix; anything but
@@ -697,7 +436,7 @@ pub(super) fn remove_created_files(prefix_path: &str, files: &[String]) -> Resul
         if !Path::new(relative)
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
-            || passes_through_link(prefix_root, relative)
+            || passes_through_link(prefix_root, relative, &mut verified_dirs)
         {
             return Err(DepError::PathEscapesPrefix(relative.clone()));
         }
@@ -715,15 +454,30 @@ pub(super) fn remove_created_files(prefix_path: &str, files: &[String]) -> Resul
 }
 
 /// Whether a folder between `prefix_root` and the file `relative` is a symlink.
-fn passes_through_link(prefix_root: &Path, relative: &str) -> bool {
-    let mut folder = prefix_root.to_path_buf();
+fn passes_through_link(
+    prefix_root: &Path,
+    relative: &str,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> bool {
     let Some(parent) = Path::new(relative).parent() else {
         return false;
     };
-    parent.components().any(|component| {
+    let full_parent = prefix_root.join(parent);
+    if verified_dirs.contains(&full_parent) {
+        return false;
+    }
+    let mut folder = prefix_root.to_path_buf();
+    for component in parent.components() {
         folder.push(component);
-        fs::symlink_metadata(&folder).is_ok_and(|meta| meta.file_type().is_symlink())
-    })
+        if verified_dirs.contains(&folder) {
+            continue;
+        }
+        if fs::symlink_metadata(&folder).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+        verified_dirs.insert(folder.clone());
+    }
+    false
 }
 
 fn prune_empty_parent_dirs(prefix_root: &Path, file_path: &Path) {

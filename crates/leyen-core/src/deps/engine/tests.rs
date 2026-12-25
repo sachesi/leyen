@@ -1,7 +1,8 @@
 use super::{
     FileFingerprint, PrefixSnapshot, collect_bounded_stderr, diff_snapshots, dll_overrides,
-    forget_winetricks_verb, overrides_to_remove, remove_created_files, stderr_tail,
-    uninstall_entries, verbs_to_forget, windows_command, winetricks_known_dll_overrides,
+    forget_winetricks_verb, overrides_to_remove, remove_created_files, snapshot_prefix,
+    stderr_tail, uninstall_entries, verbs_to_forget, windows_command,
+    winetricks_known_dll_overrides,
 };
 use leyen_model::deps::{InstalledDependency, PrefixDependencyState};
 use std::collections::BTreeMap;
@@ -218,6 +219,72 @@ fn a_tracked_file_behind_a_linked_folder_is_not_removed() {
     assert!(!prefix.join("drive_c/own.dll").exists());
 }
 
+#[test]
+fn snapshot_prefix_skips_symlinks_and_handles_proton_pfx_loop() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("host_secret.txt"), b"outside").unwrap();
+
+    let prefix = root.path().join("game-prefix");
+    std::fs::create_dir_all(prefix.join("drive_c/Program Files/Game")).unwrap();
+    std::fs::create_dir_all(prefix.join("drive_c/users/steamuser/AppData/Roaming")).unwrap();
+    std::fs::create_dir_all(prefix.join("drive_c/users/steamuser/Documents")).unwrap();
+    std::fs::write(prefix.join("drive_c/Program Files/Game/app.dll"), b"dll").unwrap();
+    std::fs::write(
+        prefix.join("drive_c/users/steamuser/AppData/Roaming/cfg.ini"),
+        b"cfg",
+    )
+    .unwrap();
+
+    // Real umu/Proton prefixes contain self-looping `pfx -> .`, intra-prefix
+    // user aliases, links to host folders, and Proton DLL links.
+    std::os::unix::fs::symlink(".", prefix.join("pfx")).unwrap();
+    std::os::unix::fs::symlink("steamuser", prefix.join("drive_c/users/player")).unwrap();
+    std::os::unix::fs::symlink(
+        "./AppData/Roaming",
+        prefix.join("drive_c/users/steamuser/Application Data"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path(),
+        prefix.join("drive_c/users/steamuser/External"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        prefix.join("drive_c/missing.dll"),
+        prefix.join("drive_c/dangling.dll"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("loop_b", prefix.join("drive_c/loop_a")).unwrap();
+    std::os::unix::fs::symlink("loop_a", prefix.join("drive_c/loop_b")).unwrap();
+
+    let snap = snapshot_prefix(prefix.to_str().unwrap())
+        .expect("snapshot must not follow symlinks or fail on pfx -> . loop");
+
+    let keys: Vec<&str> = snap.files.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "drive_c/Program Files/Game/app.dll",
+            "drive_c/users/steamuser/AppData/Roaming/cfg.ini",
+        ]
+    );
+
+    // Simulated installer creates a file inside the prefix while symlinks stay
+    // in place: diff tracks only the real path and cleanup removes it safely.
+    let added = prefix.join("drive_c/Program Files/Game/vcruntime140.dll");
+    std::fs::write(&added, b"vc").unwrap();
+    let after = snapshot_prefix(prefix.to_str().unwrap()).unwrap();
+    let changes = diff_snapshots(&snap, &after);
+    assert_eq!(
+        changes.created_files,
+        ["drive_c/Program Files/Game/vcruntime140.dll"]
+    );
+    remove_created_files(prefix.to_str().unwrap(), &changes.created_files).unwrap();
+    assert!(!added.exists());
+    assert!(outside.path().join("host_secret.txt").exists());
+}
+
 #[tokio::test]
 async fn bounded_stderr_collector_caps_memory_and_preserves_tail() {
     let mut input = Vec::new();
@@ -236,4 +303,110 @@ async fn bounded_stderr_collector_caps_memory_and_preserves_tail() {
     assert_eq!(lines[0], "line 192");
     assert_eq!(lines[8], "line 200");
     assert_eq!(lines[9].len(), 4 * 1024);
+}
+
+#[test]
+fn bench_prefix_snapshot_diff_registry_and_cleanup() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let prefix = root.to_str().unwrap();
+
+    // Build a synthetic Wine prefix with 3,000 files across nested dirs.
+    let subdirs = [
+        "drive_c/windows/system32",
+        "drive_c/windows/syswow64",
+        "drive_c/windows/Fonts",
+        "drive_c/Program Files/Common/Shared",
+        "drive_c/Program Files (x86)/Runtime/Lib",
+        "drive_c/users/steamuser/AppData/Local/Vendor",
+    ];
+    for sub in &subdirs {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    for i in 0..3000 {
+        let sub = subdirs[i % subdirs.len()];
+        std::fs::write(root.join(sub).join(format!("mod_{i:04}.dll")), b"MZ00").unwrap();
+    }
+
+    // Build a ~4 MB synthetic system.reg with 15,000 unrelated keys and 30 uninstall entries.
+    let mut sys_reg = String::with_capacity(4 * 1024 * 1024);
+    for i in 0..15_000 {
+        let _ = writeln!(
+            sys_reg,
+            "[Software\\\\Classes\\\\CLSID\\\\{{00000000-0000-0000-0000-{i:012}}}] 1700000000\n\
+             \"InprocServer32\"=\"C:\\\\windows\\\\system32\\\\combase_{i:05}.dll\"\n\
+             \"ThreadingModel\"=\"Both\"\n"
+        );
+    }
+    for i in 0..30 {
+        let _ = writeln!(
+            sys_reg,
+            "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\{{APP-{i:04}}}] 1700000000\n\
+             \"DisplayName\"=\"Sample Runtime {i}\"\n\
+             \"WindowsInstaller\"=dword:00000001\n"
+        );
+    }
+    std::fs::write(root.join("system.reg"), &sys_reg).unwrap();
+    std::fs::write(
+        root.join("user.reg"),
+        "[Software\\\\Wine\\\\DllOverrides] 1\n\"*d3dx9_43\"=\"native,builtin\"\n",
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    let mut before = PrefixSnapshot::default();
+    for _ in 0..3 {
+        before = snapshot_prefix(prefix).unwrap();
+    }
+    let snap_ms = t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+    assert_eq!(before.files.len(), 3000);
+    assert_eq!(before.uninstall_entries.len(), 30);
+
+    let mut after = PrefixSnapshot {
+        files: before.files.clone(),
+        proton_files: before.proton_files.clone(),
+        dll_overrides: before.dll_overrides.clone(),
+        winetricks_verbs: before.winetricks_verbs.clone(),
+        uninstall_entries: before.uninstall_entries.clone(),
+    };
+    let mut created_list = Vec::with_capacity(1000);
+    for i in 0..1000 {
+        let rel = format!("drive_c/Program Files/Common/Shared/added_{i:04}.dll");
+        std::fs::write(root.join(&rel), b"new").unwrap();
+        after.files.insert(
+            rel.clone(),
+            FileFingerprint {
+                len: 3,
+                modified_epoch_seconds: 2,
+            },
+        );
+        created_list.push(rel);
+    }
+
+    let t1 = Instant::now();
+    let mut diff_count = 0usize;
+    for _ in 0..50 {
+        diff_count = diff_snapshots(&before, &after).created_files.len();
+    }
+    let diff_ms = t1.elapsed().as_secs_f64() * 1000.0 / 50.0;
+    assert_eq!(diff_count, 1000);
+
+    let t2 = Instant::now();
+    let mut reg_count = 0usize;
+    for _ in 0..10 {
+        reg_count = uninstall_entries(prefix).len();
+    }
+    let reg_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
+    assert_eq!(reg_count, 30);
+
+    let t3 = Instant::now();
+    remove_created_files(prefix, &created_list).unwrap();
+    let rm_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "BENCH_LEYEN_SNAPSHOT: snapshot_3k={snap_ms:.3}ms diff_4k={diff_ms:.3}ms uninstall_reg_4mb={reg_ms:.3}ms remove_1k={rm_ms:.3}ms"
+    );
 }

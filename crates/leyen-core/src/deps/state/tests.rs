@@ -83,3 +83,33 @@ fn installed_dep_merge_keeps_unique_records() {
 
     let _ = fs::remove_dir_all(prefix);
 }
+
+#[test]
+fn concurrent_upserts_serialize_through_flock_without_data_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().to_string_lossy().to_string();
+
+    let handles: Vec<_> = (0..4)
+        .map(|idx| {
+            let prefix = prefix.clone();
+            std::thread::spawn(move || {
+                let dep_id = format!("dep-{idx}");
+                let delta = InstalledDependency {
+                    created_files: vec![format!("drive_c/windows/system32/lib{idx}.dll")],
+                    ..InstalledDependency::default()
+                };
+                upsert_installed_dep(&prefix, &dep_id, &[], &delta).unwrap();
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let state = read_prefix_dep_state_checked(&prefix).unwrap();
+    assert_eq!(state.installed.len(), 4);
+    for idx in 0..4 {
+        assert!(state.installed.contains_key(&format!("dep-{idx}")));
+    }
+}

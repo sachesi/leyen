@@ -4,66 +4,15 @@
 //! upsert/remove and atomic persistence.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io;
-use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
-use std::thread::sleep;
+use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use leyen_model::deps::{
     DEP_STATE_VERSION, InstalledDependency, PrefixDependencyState, get_prefix_deps_dir,
-    get_prefix_deps_state_path, read_prefix_dep_state_checked,
+    get_prefix_deps_state_path, merge_unique_strings, read_prefix_dep_state_checked,
 };
-
-/// RAII guard that acquires `LOCK_EX | LOCK_NB` with retry + timeout.
-/// Releases the lock on Drop — panic-safe.
-struct FlockGuard {
-    file: File,
-}
-
-impl FlockGuard {
-    fn lock(path: &Path, timeout: Duration) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
-        let fd = file.as_raw_fd();
-
-        let start = std::time::Instant::now();
-        loop {
-            let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if result == 0 {
-                return Ok(Self { file });
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::WouldBlock {
-                return Err(err);
-            }
-            if start.elapsed() >= timeout {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "Timed out waiting for lock on '{}' after {:?}",
-                        path.display(),
-                        timeout
-                    ),
-                ));
-            }
-            sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
+use leyen_model::paths::FlockGuard;
 
 fn prefix_deps_lock_path(prefix_path: &str) -> PathBuf {
     get_prefix_deps_dir(prefix_path).join(".state.lock")
@@ -141,12 +90,6 @@ fn current_epoch_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-}
-
-fn merge_unique_strings(existing: &[String], additional: &[String]) -> Vec<String> {
-    let mut merged: BTreeSet<String> = existing.iter().cloned().collect();
-    merged.extend(additional.iter().cloned());
-    merged.into_iter().collect()
 }
 
 fn unique_sorted_strings(values: Vec<String>) -> Vec<String> {

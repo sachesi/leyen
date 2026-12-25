@@ -5,10 +5,12 @@
 //! the base dirs) so clients and the daemon agree on where `games.toml`,
 //! `settings.toml`, data and caches live.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use directories::ProjectDirs;
 use uuid::Uuid;
@@ -92,3 +94,59 @@ pub fn atomic_write_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
     }
     result
 }
+
+/// Exclusive non-blocking file lock guard with exponential backoff and timeout.
+/// Releases the lock on drop.
+pub struct FlockGuard {
+    file: File,
+}
+
+impl FlockGuard {
+    pub fn lock(path: &Path, timeout: Duration) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("create_dir_all '{}': {err}", path.display()),
+                )
+            })?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+
+        let start = Instant::now();
+        let mut backoff = Duration::from_millis(5);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(err)) => return Err(err),
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "Timed out waiting for lock on '{}' after {timeout:?}",
+                        path.display(),
+                    ),
+                ));
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests;

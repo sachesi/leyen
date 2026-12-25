@@ -56,3 +56,14 @@ fn a_provided_font_installed_again_keeps_its_provider() {
         vec!["arial32".to_string()]
     );
 }
+
+#[test]
+fn merge_unique_strings_deduplicates_and_sorts() {
+    let existing = vec!["b".to_string(), "a".to_string(), "b".to_string()];
+    let additional = vec!["c".to_string(), "a".to_string()];
+    assert_eq!(
+        merge_unique_strings(&existing, &additional),
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
+    assert!(merge_unique_strings(&[], &[]).is_empty());
+}

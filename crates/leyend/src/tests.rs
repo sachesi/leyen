@@ -149,3 +149,131 @@ async fn idle_exit_parks_while_busy_and_fires_once_at_deadline() {
         checks.load(Ordering::SeqCst)
     );
 }
+
+#[tokio::test]
+async fn sessions_relay_coalesces_burst_to_latest_and_notifies_idle() {
+    let cache: LibraryIdCache = Arc::new(tokio::sync::RwLock::new(Some(HashMap::from([(
+        "g1".to_string(),
+        "ly-0001".to_string(),
+    )]))));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let (tx, rx) = tokio::sync::watch::channel(Vec::new());
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+
+    // Burst 50 snapshots before the relay polls: watch keeps only the latest.
+    for pid in 1..=50_u32 {
+        tx.send(vec![leyen_core::launch::RunningGameSnapshot {
+            game_id: "g1".to_string(),
+            pid,
+            started_at_epoch_seconds: 100,
+            elapsed_seconds: u64::from(pid),
+            tracked_pid_count: 1,
+        }])
+        .unwrap();
+    }
+
+    let handle = {
+        let idle = idle.clone();
+        tokio::spawn(async move {
+            relays::run_sessions_relay(rx, cache, &idle, |mapped| {
+                let out_tx = out_tx.clone();
+                async move {
+                    let _ = out_tx.send(mapped).await;
+                }
+            })
+            .await;
+        })
+    };
+
+    let first = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+        .await
+        .expect("timed out waiting for coalesced session snapshot")
+        .expect("relay closed early");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].pid, 50);
+
+    // Sending an identical snapshot is deduplicated.
+    tx.send(vec![leyen_core::launch::RunningGameSnapshot {
+        game_id: "g1".to_string(),
+        pid: 50,
+        started_at_epoch_seconds: 100,
+        elapsed_seconds: 50,
+        tracked_pid_count: 1,
+    }])
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), out_rx.recv())
+            .await
+            .is_err()
+    );
+
+    // Clearing sessions emits empty and wakes idle_notify.
+    let idle_wait = idle.notified();
+    tokio::pin!(idle_wait);
+    idle_wait.as_mut().enable();
+    tx.send(Vec::new()).unwrap();
+    let cleared = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+        .await
+        .expect("timed out waiting for cleared sessions")
+        .expect("relay closed early");
+    assert!(cleared.is_empty());
+    tokio::time::timeout(Duration::from_secs(1), idle_wait)
+        .await
+        .expect("idle notify should fire when sessions become empty");
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn programs_relay_coalesces_burst_to_latest_and_notifies_idle() {
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let (tx, rx) = tokio::sync::watch::channel(Vec::new());
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+
+    // Burst 50 program snapshots before the relay polls: watch keeps only the latest.
+    for idx in 1..=50_u32 {
+        tx.send(vec![leyen_core::launch::PrefixProgram {
+            unit: format!("unit-{idx}"),
+            prefix: "/tmp/prefix".to_string(),
+            label: format!("tool-{idx}"),
+        }])
+        .unwrap();
+    }
+
+    let handle = {
+        let idle = idle.clone();
+        tokio::spawn(async move {
+            relays::run_programs_relay(rx, &idle, |mapped| {
+                let out_tx = out_tx.clone();
+                async move {
+                    let _ = out_tx.send(mapped).await;
+                }
+            })
+            .await;
+        })
+    };
+
+    let first = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+        .await
+        .expect("timed out waiting for coalesced programs snapshot")
+        .expect("relay closed early");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].unit, "unit-50");
+
+    let idle_wait = idle.notified();
+    tokio::pin!(idle_wait);
+    idle_wait.as_mut().enable();
+    tx.send(Vec::new()).unwrap();
+    let cleared = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+        .await
+        .expect("timed out waiting for cleared programs")
+        .expect("relay closed early");
+    assert!(cleared.is_empty());
+    tokio::time::timeout(Duration::from_secs(1), idle_wait)
+        .await
+        .expect("idle notify should fire when programs become empty");
+
+    drop(tx);
+    handle.await.unwrap();
+}

@@ -71,67 +71,110 @@ pub(crate) fn spawn_bus_watch(connection: Connection, shutdown: Arc<tokio::sync:
     });
 }
 
+/// Forwards coalesced running-game snapshots from `rx` through `emit`, skipping
+/// unchanged snapshots and notifying `idle` whenever no game is running.
+pub(crate) async fn run_sessions_relay<F, Fut>(
+    mut rx: tokio::sync::watch::Receiver<Vec<leyen_core::launch::RunningGameSnapshot>>,
+    library_ids: LibraryIdCache,
+    idle: &tokio::sync::Notify,
+    mut emit: F,
+) where
+    F: FnMut(Vec<leyen_ipc::RunningGameSnapshot>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // The engine publishes every monitor tick; only forward a snapshot
+    // that differs from the last one sent so idle ticks stay off the bus.
+    let mut last: Option<Vec<leyen_ipc::RunningGameSnapshot>> = None;
+    while rx.changed().await.is_ok() {
+        let core = rx.borrow_and_update().clone();
+        let mapped = map_snapshots(core, &library_ids).await;
+        if mapped.is_empty() {
+            idle.notify_one();
+        }
+        if last.as_ref() == Some(&mapped) {
+            continue;
+        }
+        last = Some(mapped.clone());
+        emit(mapped).await;
+    }
+}
+
+/// Forwards coalesced prefix-program snapshots from `rx` through `emit`,
+/// notifying `idle` whenever no prefix program is running.
+pub(crate) async fn run_programs_relay<F, Fut>(
+    mut rx: tokio::sync::watch::Receiver<Vec<leyen_core::launch::PrefixProgram>>,
+    idle: &tokio::sync::Notify,
+    mut emit: F,
+) where
+    F: FnMut(Vec<leyen_ipc::PrefixProgram>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while rx.changed().await.is_ok() {
+        let programs = rx.borrow_and_update().clone();
+        if programs.is_empty() {
+            idle.notify_one();
+        }
+        emit(map_programs(programs)).await;
+    }
+}
+
 /// Wires the engine's publish/log hooks to D-Bus signals.
 pub(crate) fn install_listeners(connection: &Connection, library_ids: LibraryIdCache) {
-    // SessionsChanged: the engine publishes core snapshots; map + emit.
-    let (sessions_tx, mut sessions_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Vec<leyen_core::launch::RunningGameSnapshot>>();
+    // SessionsChanged: watch keeps only the latest snapshot in O(1) memory;
+    // map + emit changed snapshots on the bus.
+    let (sessions_tx, sessions_rx) =
+        tokio::sync::watch::channel(Vec::<leyen_core::launch::RunningGameSnapshot>::new());
     leyen_core::launch::set_sessions_listener(move |snaps| {
         let _ = sessions_tx.send(snaps);
     });
     let conn = connection.clone();
     spawn_supervised("sessions-relay", async move {
-        // The engine publishes every monitor tick; only forward a snapshot
-        // that differs from the last one sent so idle ticks stay off the bus.
-        let mut last: Option<Vec<leyen_ipc::RunningGameSnapshot>> = None;
-        while let Some(core) = sessions_rx.recv().await {
-            let mapped = map_snapshots(core, &library_ids).await;
-            if mapped.is_empty() {
-                idle_notify().notify_one();
+        run_sessions_relay(sessions_rx, library_ids, idle_notify(), |mapped| {
+            let conn = conn.clone();
+            async move {
+                if let Err(e) = conn
+                    .emit_signal(
+                        Option::<&str>::None,
+                        OBJECT_PATH,
+                        INTERFACE,
+                        "SessionsChanged",
+                        &(mapped,),
+                    )
+                    .await
+                {
+                    warn!("leyend: failed to emit SessionsChanged: {e}");
+                }
             }
-            if last.as_ref() == Some(&mapped) {
-                continue;
-            }
-            last = Some(mapped.clone());
-            if let Err(e) = conn
-                .emit_signal(
-                    Option::<&str>::None,
-                    OBJECT_PATH,
-                    INTERFACE,
-                    "SessionsChanged",
-                    &(mapped,),
-                )
-                .await
-            {
-                warn!("leyend: failed to emit SessionsChanged: {e}");
-            }
-        }
+        })
+        .await;
     });
 
-    let (programs_tx, mut programs_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Vec<leyen_core::launch::PrefixProgram>>();
+    // PrefixProgramsChanged: watch keeps only the latest snapshot in O(1) memory.
+    let (programs_tx, programs_rx) =
+        tokio::sync::watch::channel(Vec::<leyen_core::launch::PrefixProgram>::new());
     leyen_core::prefix_tool::set_programs_listener(move |programs| {
         let _ = programs_tx.send(programs);
     });
     let conn = connection.clone();
     spawn_supervised("programs-relay", async move {
-        while let Some(programs) = programs_rx.recv().await {
-            if programs.is_empty() {
-                idle_notify().notify_one();
+        run_programs_relay(programs_rx, idle_notify(), |mapped| {
+            let conn = conn.clone();
+            async move {
+                if let Err(e) = conn
+                    .emit_signal(
+                        Option::<&str>::None,
+                        OBJECT_PATH,
+                        INTERFACE,
+                        "PrefixProgramsChanged",
+                        &(mapped,),
+                    )
+                    .await
+                {
+                    warn!("leyend: failed to emit PrefixProgramsChanged: {e}");
+                }
             }
-            if let Err(e) = conn
-                .emit_signal(
-                    Option::<&str>::None,
-                    OBJECT_PATH,
-                    INTERFACE,
-                    "PrefixProgramsChanged",
-                    &(map_programs(programs),),
-                )
-                .await
-            {
-                warn!("leyend: failed to emit PrefixProgramsChanged: {e}");
-            }
-        }
+        })
+        .await;
     });
 
     // LogsAppended: coalesce the per-line notifications (watch keeps only the

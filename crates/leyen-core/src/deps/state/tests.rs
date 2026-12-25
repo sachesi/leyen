@@ -48,7 +48,7 @@ fn checked_read_refuses_newer_schema_version() {
     .unwrap();
 
     let err = read_prefix_dep_state_checked(&prefix_str).unwrap_err();
-    assert!(err.contains("newer version of leyen"), "{err}");
+    assert!(err.to_string().contains("newer version of leyen"), "{err}");
 
     let _ = fs::remove_dir_all(prefix);
 }

@@ -148,7 +148,11 @@ pub async fn run_wine_tool(tool: Tool, target: ToolTarget) -> String {
     }
     match daemon::run_in_prefix(target.prefix.trim(), target.proton.trim(), name).await {
         Ok(()) => launched_msg,
-        Err(err) => tr!("failed-to-run-program", program = name, error = &err),
+        Err(err) => tr!(
+            "failed-to-run-program",
+            program = name,
+            error = err.to_string()
+        ),
     }
 }
 
@@ -162,12 +166,12 @@ pub async fn pick_and_run(target: ToolTarget) -> Option<String> {
     let program = match crate::form::choose(crate::form::Field::Program).await {
         Ok(Some(program)) => program,
         Ok(None) => return None,
-        Err(reason) => return Some(reason),
+        Err(reason) => return Some(reason.to_string()),
     };
     Some(
         match daemon::run_in_prefix(target.prefix.trim(), target.proton.trim(), &program).await {
             Ok(()) => tr!("program-launched-in-prefix"),
-            Err(err) => tr!("failed-to-run-in-prefix", error = &err),
+            Err(err) => tr!("failed-to-run-in-prefix", error = err.to_string()),
         },
     )
 }

@@ -23,12 +23,11 @@ use crate::runtime::umu::{
     download_winetricks, get_umu_run_path, is_umu_run_available, is_winetricks_available,
 };
 
+use super::DepError;
 use super::recipes::get_dep_steps;
 use super::state::{remove_installed_dep, upsert_installed_dep};
 
-use runner::{
-    LineWatcher, check_proton, join_err, record_pending, run_umu_command_watched, stderr_tail,
-};
+use runner::{LineWatcher, check_proton, record_pending, run_umu_command_watched, stderr_tail};
 pub(super) use runner::{configure_umu_command_async, run_umu_command};
 pub use runner::{roll_back_interrupted_installs, stop_orphaned_jobs};
 use snapshot::{
@@ -98,7 +97,7 @@ pub async fn install_dep(
     proton_path: &str,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(usize, usize, String) + Send + Sync + 'static,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, DepError> {
     let on_progress = Arc::new(on_progress);
     let profile = get_dep_profile(dep_id);
     let needs_winetricks = profile
@@ -115,36 +114,27 @@ pub async fn install_dep(
     let cache_dir = get_deps_cache_dir();
 
     let Some(_prefix_guard) = try_lock_prefix_op(&prefix_path).await else {
-        return Err(tr!("dep-operation-already-running"));
+        return Err(DepError::AlreadyRunning);
     };
 
     // Preflight: the dependency cache must be writable for downloads.
     let cache_check = cache_dir.clone();
     tokio::task::spawn_blocking(move || fs::create_dir_all(&cache_check))
-        .await
-        .map_err(join_err)
-        .and_then(|r| r.map_err(|e| tr!("dep-cache-not-writable", error = e.to_string())))?;
+        .await?
+        .map_err(DepError::CacheNotWritable)?;
 
     ensure_umu_ready(needs_winetricks, &*on_progress, &cancel).await?;
 
     let prefix_path_for_state = prefix_path.clone();
-    let state = match tokio::task::spawn_blocking(move || {
-        read_prefix_dep_state_checked(&prefix_path_for_state)
-    })
-    .await
-    .map_err(join_err)
-    .and_then(|r| r)
-    {
-        Ok(state) => state,
-        Err(err) => {
-            return Err(tr!("dep-state-corrupt", error = &err));
-        }
-    };
+    let state =
+        tokio::task::spawn_blocking(move || read_prefix_dep_state_checked(&prefix_path_for_state))
+            .await?
+            .map_err(DepError::StateCorrupt)?;
 
     let install_plan = match build_install_plan(&dep_id, &state) {
         Ok(plan) if !plan.is_empty() => plan,
         Ok(_) => return Ok(Some(tr!("dep-already-installed"))),
-        Err(message) => return Err(message),
+        Err(err) => return Err(err),
     };
 
     let total_steps = install_plan
@@ -152,7 +142,7 @@ pub async fn install_dep(
         .map(|profile| get_dep_steps(profile.id).len())
         .sum::<usize>();
     if total_steps == 0 {
-        return Err(format!("No install steps defined for '{}'", dep_id));
+        return Err(DepError::NoStepsDefined(dep_id));
     }
 
     info!(
@@ -192,14 +182,8 @@ pub async fn install_dep(
         )
         .await?;
         let registry = Path::new(&prefix_path).join("system.reg");
-        if !tokio::task::spawn_blocking(move || registry.is_file())
-            .await
-            .map_err(join_err)?
-        {
-            return Err(tr!(
-                "proton-prepare-prefix-failed",
-                error = stderr_tail(&output.stderr)
-            ));
+        if !tokio::task::spawn_blocking(move || registry.is_file()).await? {
+            return Err(DepError::PrefixPrepareFailed(stderr_tail(&output.stderr)));
         }
     }
 
@@ -270,18 +254,15 @@ pub async fn install_dep(
 
             let results = join_all(futures).await;
             done.store(true, Ordering::Relaxed);
-            let mut first_error: Option<String> = None;
+            let mut first_error: Option<DepError> = None;
             for result in results {
                 match result {
                     Ok(changes) => recorded.merge(changes),
-                    // Siblings aborted by the flag report "Canceled."; keep
-                    // the error that actually caused the abort.
                     Err(error) => {
                         error!("[dep:{}] download failed: {}", profile.id, error);
-                        let cancelled = tr!("dep-cancelled");
                         if first_error.is_none()
-                            || (error != cancelled
-                                && first_error.as_deref() == Some(cancelled.as_str()))
+                            || (!matches!(error, DepError::Cancelled)
+                                && matches!(first_error, Some(DepError::Cancelled)))
                         {
                             first_error = Some(error);
                         }
@@ -290,7 +271,7 @@ pub async fn install_dep(
             }
             if let Some(error) = first_error {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(tr!("dep-cancelled"));
+                    return Err(DepError::Cancelled);
                 }
                 return Err(error);
             }
@@ -302,10 +283,7 @@ pub async fn install_dep(
         // This is cheaper than per-step scans and more robust.
         let snapshot_before = {
             let p = prefix_path.clone();
-            tokio::task::spawn_blocking(move || snapshot_prefix(&p))
-                .await
-                .map_err(join_err)
-                .and_then(|r| r)?
+            tokio::task::spawn_blocking(move || snapshot_prefix(&p)).await??
         };
         let (pending, snapshot_before) = {
             let (prefix, dep_id) = (prefix_path.clone(), profile.id.to_string());
@@ -313,15 +291,13 @@ pub async fn install_dep(
                 record_pending(&prefix, &dep_id, &snapshot_before)
                     .map(|path| (path, snapshot_before))
             })
-            .await
-            .map_err(join_err)
-            .and_then(|r| r)?
+            .await??
         };
 
-        let mut step_error: Option<String> = None;
+        let mut step_error: Option<DepError> = None;
         for step in &execution_steps {
             if cancel.load(Ordering::Relaxed) {
-                step_error = Some(tr!("dep-cancelled"));
+                step_error = Some(DepError::Cancelled);
                 break;
             }
             completed_steps += 1;
@@ -355,7 +331,7 @@ pub async fn install_dep(
             let p = prefix_path.clone();
             match tokio::task::spawn_blocking(move || snapshot_prefix(&p))
                 .await
-                .map_err(join_err)
+                .map_err(DepError::Task)
                 .and_then(|r| r)
             {
                 Ok(after) => recorded.merge(diff_snapshots(&snapshot_before, &after)),
@@ -382,7 +358,7 @@ pub async fn install_dep(
                     remove_created_files(&cleanup_prefix, &cleanup_files)
                 })
                 .await
-                .map_err(join_err)
+                .map_err(DepError::Task)
                 .and_then(|r| r)
                 {
                     warn!(
@@ -410,9 +386,7 @@ pub async fn install_dep(
                     &upsert_record,
                 )
             })
-            .await
-            .map_err(join_err)
-            .and_then(|r| r)?;
+            .await??;
         }
         let _ = tokio::fs::remove_file(&pending).await;
 
@@ -425,7 +399,7 @@ pub async fn install_dep(
                 upsert_installed_dep(&stub_prefix, &stub_id, &deps, &stub)
             })
             .await
-            .map_err(join_err)
+            .map_err(DepError::Task)
             .and_then(|r| r)
             {
                 warn!(
@@ -466,28 +440,20 @@ pub async fn uninstall_dep(
     proton_path: &str,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(usize, usize, String) + Send + 'static,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, DepError> {
     let dep_id = dep_id.to_string();
     let prefix_path = prefix_path.to_string();
     let proton_path = proton_path.to_string();
     let cache_dir = get_deps_cache_dir();
 
     let Some(_prefix_guard) = try_lock_prefix_op(&prefix_path).await else {
-        return Err(tr!("dep-operation-already-running"));
+        return Err(DepError::AlreadyRunning);
     };
     let prefix_path_for_state = prefix_path.clone();
-    let state = match tokio::task::spawn_blocking(move || {
-        read_prefix_dep_state_checked(&prefix_path_for_state)
-    })
-    .await
-    .map_err(join_err)
-    .and_then(|r| r)
-    {
-        Ok(state) => state,
-        Err(err) => {
-            return Err(tr!("dep-state-corrupt", error = &err));
-        }
-    };
+    let state =
+        tokio::task::spawn_blocking(move || read_prefix_dep_state_checked(&prefix_path_for_state))
+            .await?
+            .map_err(DepError::StateCorrupt)?;
 
     let installed = match state.installed.get(&dep_id).cloned() {
         Some(installed) => installed,
@@ -495,19 +461,16 @@ pub async fn uninstall_dep(
     };
     let dependents = find_installed_dependents(&state, &dep_id);
     if !dependents.is_empty() {
-        return Err(tr!(
-            "dep-cannot-remove-required",
-            name = &dep_id,
-            dependents = dependents.join(", ")
-        ));
+        return Err(DepError::RequiredByDependents {
+            name: dep_id,
+            dependents: dependents.join(", "),
+        });
     }
 
     let uninstall_entries = if installed.uninstall_entries.is_empty() {
         let prefix = prefix_path.clone();
         let files = installed.created_files.clone();
-        tokio::task::spawn_blocking(move || bundles_among(&prefix, &files))
-            .await
-            .map_err(join_err)?
+        tokio::task::spawn_blocking(move || bundles_among(&prefix, &files)).await?
     } else {
         installed.uninstall_entries.clone()
     };
@@ -539,7 +502,7 @@ pub async fn uninstall_dep(
     let total_actions = actions.len();
     for (index, (description, action)) in actions.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Err(tr!("dep-cancelled"));
+            return Err(DepError::Cancelled);
         }
         on_progress(index + 1, total_actions, description.clone());
 
@@ -567,7 +530,7 @@ pub async fn uninstall_dep(
             CleanupAction::RemoveCreatedFiles(files) => {
                 tokio::task::spawn_blocking(move || remove_created_files(&prefix_path, &files))
                     .await
-                    .map_err(join_err)
+                    .map_err(DepError::Task)
                     .and_then(|r| r)
             }
         };
@@ -585,7 +548,7 @@ pub async fn uninstall_dep(
                 .try_for_each(|verb| forget_winetricks_verb(&forget_prefix, verb))
         })
         .await
-        .map_err(join_err)
+        .map_err(DepError::Task)
         .and_then(|r| r)
         .inspect_err(|error| error!("[dep:{}] removal failed: {}", dep_id, error))?;
     }
@@ -594,9 +557,7 @@ pub async fn uninstall_dep(
         let remove_prefix = prefix_path.clone();
         let remove_id = dep_id.clone();
         tokio::task::spawn_blocking(move || remove_installed_dep(&remove_prefix, &remove_id))
-            .await
-            .map_err(join_err)
-            .and_then(|r| r)?;
+            .await??;
     }
 
     if let Some(profile) = get_dep_profile(&dep_id) {
@@ -611,7 +572,7 @@ pub async fn uninstall_dep(
                     remove_installed_dep(&remove_prefix, &remove_id)
                 })
                 .await
-                .map_err(join_err)
+                .map_err(DepError::Task)
                 .and_then(|r| r)
                 {
                     warn!(
@@ -641,34 +602,34 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
     check_winetricks: bool,
     on_progress: &F,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     info!("[dep] Checking umu-launcher availability…");
     if UMU_DOWNLOADING.load(Ordering::Relaxed) {
-        return Err(tr!("umu-still-downloading"));
+        return Err(DepError::UmuStillDownloading);
     }
 
     if !tokio::task::spawn_blocking(is_umu_run_available)
         .await
         .unwrap_or_else(|e| {
-            log::warn!("is_umu_run_available task failed: {}", join_err(e));
+            log::warn!("is_umu_run_available task failed: {}", DepError::Task(e));
             false
         })
     {
         info!("[dep] umu-launcher not available");
-        return Err(tr!("umu-not-installed"));
+        return Err(DepError::UmuNotInstalled);
     }
     info!("[dep] umu-launcher is available");
 
     if check_winetricks {
         info!("[dep] Checking winetricks availability…");
         if WINETRICKS_DOWNLOADING.load(Ordering::Relaxed) {
-            return Err(tr!("winetricks-still-downloading"));
+            return Err(DepError::WinetricksStillDownloading);
         }
 
         if !tokio::task::spawn_blocking(is_winetricks_available)
             .await
             .unwrap_or_else(|e| {
-                log::warn!("is_winetricks_available task failed: {}", join_err(e));
+                log::warn!("is_winetricks_available task failed: {}", DepError::Task(e));
                 false
             })
         {
@@ -679,8 +640,8 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
                 info!("[dep] Starting winetricks download…");
                 let result = tokio::task::spawn_blocking(download_winetricks)
                     .await
-                    .map_err(join_err)
-                    .and_then(|r| r.map_err(|e| e.to_string()));
+                    .map_err(|_| DepError::WinetricksDownloadFailed)
+                    .and_then(|r| r.map_err(|_| DepError::WinetricksDownloadFailed));
                 if result.is_err() {
                     warn!("[dep] winetricks download failed");
                     WINETRICKS_DOWNLOAD_STARTED.store(false, Ordering::Relaxed);
@@ -688,7 +649,7 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
                     info!("[dep] winetricks download completed");
                 }
                 WINETRICKS_DOWNLOADING.store(false, Ordering::Relaxed);
-                result.map_err(|_| tr!("winetricks-download-failed"))?;
+                result?;
             }
 
             // Wait for the download to complete if another caller started it
@@ -697,7 +658,7 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
             }
             while WINETRICKS_DOWNLOADING.load(Ordering::Relaxed) {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(tr!("dep-cancelled"));
+                    return Err(DepError::Cancelled);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
@@ -705,11 +666,11 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
             if !tokio::task::spawn_blocking(is_winetricks_available)
                 .await
                 .unwrap_or_else(|e| {
-                    log::warn!("is_winetricks_available task failed: {}", join_err(e));
+                    log::warn!("is_winetricks_available task failed: {}", DepError::Task(e));
                     false
                 })
             {
-                return Err("winetricks not available after download".to_string());
+                return Err(DepError::WinetricksUnavailableAfterDownload);
             }
             info!("[dep] winetricks is available");
         } else {
@@ -723,7 +684,7 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
 fn build_install_plan(
     dep_id: &str,
     state: &leyen_model::deps::PrefixDependencyState,
-) -> Result<Vec<&'static DepProfile>, String> {
+) -> Result<Vec<&'static DepProfile>, DepError> {
     let mut visiting = BTreeSet::new();
     let mut planned_ids = BTreeSet::new();
     let mut planned = Vec::new();
@@ -745,17 +706,17 @@ fn append_install_plan(
     planned_ids: &mut BTreeSet<String>,
     planned: &mut Vec<&'static DepProfile>,
     include_even_if_installed: bool,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     if planned_ids.contains(dep_id) {
         return Ok(());
     }
 
     if !visiting.insert(dep_id.to_string()) {
-        return Err(format!("Dependency cycle detected for '{}'", dep_id));
+        return Err(DepError::DependencyCycle(dep_id.to_string()));
     }
 
-    let profile = get_dep_profile(dep_id)
-        .ok_or_else(|| format!("No dependency profile found for '{}'", dep_id))?;
+    let profile =
+        get_dep_profile(dep_id).ok_or_else(|| DepError::ProfileNotFound(dep_id.to_string()))?;
 
     for dependency in profile.dependencies {
         append_install_plan(dependency, state, visiting, planned_ids, planned, false)?;

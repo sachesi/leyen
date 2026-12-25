@@ -11,6 +11,7 @@ use meridian_toolkit::prelude::*;
 
 use crate::app::Message;
 use crate::daemon::off_loop;
+use crate::error::{IconError, WindowError};
 use crate::icons::{
     clear_game_icon, clear_group_icon, extract_game_icon, save_custom_game_icon,
     save_custom_group_icon,
@@ -305,7 +306,7 @@ const WINDOWS_PROGRAMS: &[&str] = &["*.exe", "*.msi", "*.bat", "*.cmd", "*.com"]
 const IMAGES: &[&str] = &["*.png", "*.jpg", "*.jpeg", "*.ico"];
 
 /// Asks for the file or folder `field` takes. `Ok(None)` when nothing was chosen.
-pub async fn choose(field: Field) -> Result<Option<String>, String> {
+pub async fn choose(field: Field) -> Result<Option<String>, WindowError> {
     let mut asked = Asked::new(field.title()).folder(field.folder());
     match field {
         Field::Executable | Field::Program => {
@@ -321,7 +322,7 @@ pub async fn choose(field: Field) -> Result<Option<String>, String> {
     }
     let chosen = files::open(asked).await.map_err(|err| {
         log::warn!("the file chooser failed: {err}");
-        tr!("file-chooser-unavailable")
+        WindowError::FileChooserUnavailable
     })?;
     Ok(chosen
         .into_iter()
@@ -335,10 +336,14 @@ pub async fn apply_game_icon(
     game_id: String,
     exe_path: String,
     custom_icon: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, WindowError> {
     off_loop(move || match custom_icon {
-        Some(icon_file) if icon_file.trim().is_empty() => Err(tr!("custom-icon-required")),
-        Some(icon_file) => save_custom_game_icon(&game_id, &icon_file).map(|()| None),
+        Some(icon_file) if icon_file.trim().is_empty() => {
+            Err(WindowError::Icon(IconError::CustomIconRequired))
+        }
+        Some(icon_file) => save_custom_game_icon(&game_id, &icon_file)
+            .map(|()| None)
+            .map_err(WindowError::from),
         None => match extract_game_icon(&game_id, &exe_path) {
             Ok(()) => Ok(None),
             Err(_) => {
@@ -348,21 +353,26 @@ pub async fn apply_game_icon(
         },
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(WindowError::BackgroundTaskFailed))
 }
 
 /// Writes the group's managed icon from the custom file, or removes it.
-pub async fn apply_group_icon(group_id: String, custom_icon: Option<String>) -> Result<(), String> {
+pub async fn apply_group_icon(
+    group_id: String,
+    custom_icon: Option<String>,
+) -> Result<(), WindowError> {
     off_loop(move || match custom_icon {
-        Some(icon_file) if icon_file.trim().is_empty() => Err(tr!("custom-icon-required")),
-        Some(icon_file) => save_custom_group_icon(&group_id, &icon_file),
+        Some(icon_file) if icon_file.trim().is_empty() => {
+            Err(WindowError::Icon(IconError::CustomIconRequired))
+        }
+        Some(icon_file) => save_custom_group_icon(&group_id, &icon_file).map_err(WindowError::from),
         None => {
             clear_group_icon(&group_id);
             Ok(())
         }
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(WindowError::BackgroundTaskFailed))
 }
 
 /// A managed icon as it was before a save wrote a new one, put back when the save

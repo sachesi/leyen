@@ -24,58 +24,53 @@ use leyen_model::library::read_library_from_disk;
 use leyen_model::models::{GlobalSettings, LibraryItem};
 use leyen_model::tr;
 
+use crate::error::DaemonError;
+
 type Reply<T> = async_channel::Sender<T>;
 
 /// Commands sent from the window's loop to the zbus thread. Replies carry the
 /// daemon's failure reason — a D-Bus error must reach the user as an error,
 /// never silently become a defaulted value.
 enum DaemonCommand {
-    Launch(String, Reply<Result<(), String>>),
-    Stop(String, Reply<Result<bool, String>>),
-    GetRunning(Reply<Result<Vec<RunningGameSnapshot>, String>>),
-    GetRuntime(Reply<Result<RuntimeReadiness, String>>),
-    GetLogs(u64, Reply<Result<(u64, Vec<LogEntry>), String>>),
-    ClearLogs(Reply<Result<(), String>>),
-    SaveLibrary(Vec<u8>, Reply<Result<(), String>>),
-    ReloadSettings(Reply<Result<(), String>>),
+    Launch(String, Reply<Result<(), DaemonError>>),
+    Stop(String, Reply<Result<bool, DaemonError>>),
+    GetRunning(Reply<Result<Vec<RunningGameSnapshot>, DaemonError>>),
+    GetRuntime(Reply<Result<RuntimeReadiness, DaemonError>>),
+    GetLogs(u64, Reply<Result<(u64, Vec<LogEntry>), DaemonError>>),
+    ClearLogs(Reply<Result<(), DaemonError>>),
+    SaveLibrary(Vec<u8>, Reply<Result<(), DaemonError>>),
+    ReloadSettings(Reply<Result<(), DaemonError>>),
     InstallDep {
         prefix: String,
         dep_id: String,
         proton: String,
-        reply: Reply<Result<String, String>>,
+        reply: Reply<Result<String, DaemonError>>,
     },
     UninstallDep {
         prefix: String,
         dep_id: String,
         proton: String,
-        reply: Reply<Result<String, String>>,
+        reply: Reply<Result<String, DaemonError>>,
     },
-    CancelDep(String, Reply<Result<bool, String>>),
+    CancelDep(String, Reply<Result<bool, DaemonError>>),
     RunInPrefix {
         prefix: String,
         proton: String,
         program: String,
-        reply: Reply<Result<(), String>>,
+        reply: Reply<Result<(), DaemonError>>,
     },
-    GetPrograms(Reply<Result<Vec<PrefixProgram>, String>>),
-    GetDepJobs(Reply<Result<Vec<DepJob>, String>>),
-    StopProgram(String, Reply<Result<bool, String>>),
+    GetPrograms(Reply<Result<Vec<PrefixProgram>, DaemonError>>),
+    GetDepJobs(Reply<Result<Vec<DepJob>, DaemonError>>),
+    StopProgram(String, Reply<Result<bool, DaemonError>>),
 }
 
-/// Daemon signals forwarded to the window's loop. Some fields mirror the D-Bus
-/// contract but aren't consumed (the log window pulls by its own offset; the
-/// dependency page tracks its own job).
+/// Daemon signals forwarded to the window's loop.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum DaemonEvent {
     SessionsChanged(Vec<RunningGameSnapshot>),
-    LogsAppended(u64),
+    LogsAppended,
     DepProgress {
         job_id: String,
-        prefix: String,
-        dep_id: String,
-        phase: String,
-        fraction: f64,
         msg: String,
     },
     DepFinished {
@@ -110,47 +105,39 @@ const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Timeout for state-changing daemon calls (launch can do real work inline).
 const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The daemon's error message from a failed method call, without the D-Bus
-/// error-name noise. The bus's own errors all mean the daemon is out of reach.
-fn dbus_error_message(err: &zbus::Error) -> String {
+/// The daemon's error from a failed method call, without the D-Bus error-name
+/// noise. The bus's own errors all mean the daemon is out of reach.
+fn dbus_error(err: &zbus::Error) -> DaemonError {
     match err {
         zbus::Error::MethodError(name, _, _)
             if name.as_str().starts_with("org.freedesktop.DBus.Error.") =>
         {
-            daemon_unreachable_message()
+            DaemonError::Unreachable
         }
-        zbus::Error::MethodError(_, Some(msg), _) => msg.clone(),
+        zbus::Error::MethodError(_, Some(msg), _) => DaemonError::Daemon(msg.clone()),
         // Connection and protocol failures: the details go to the log, which the
         // callers write before this.
-        _ => daemon_unreachable_message(),
+        _ => DaemonError::Unreachable,
     }
 }
 
-fn daemon_unreachable_message() -> String {
-    tr!("daemon-unreachable")
-}
-
-fn timed_out_message() -> String {
-    tr!("daemon-timed-out")
-}
-
 /// Awaits a proxy call with a timeout; failures are logged as warnings, being about
-/// the session rather than the program, and returned as the user-facing message. A
+/// the session rather than the program, and returned as the user-facing error. A
 /// wedged daemon must never hang a UI reply forever.
 async fn bounded<T>(
     what: &str,
     timeout: std::time::Duration,
     fut: impl Future<Output = zbus::Result<T>>,
-) -> Result<T, String> {
+) -> Result<T, DaemonError> {
     match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => {
             log::warn!("{what} failed: {e}");
-            Err(dbus_error_message(&e))
+            Err(dbus_error(&e))
         }
         Err(_) => {
             log::warn!("{what} timed out after {timeout:?}");
-            Err(timed_out_message())
+            Err(DaemonError::TimedOut)
         }
     }
 }
@@ -427,7 +414,7 @@ async fn save_library_versioned(
     proxy: &LeyenProxy<'_>,
     evt_tx: &async_channel::Sender<DaemonEvent>,
     bytes: Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), DaemonError> {
     // Ask the daemon for its version first. This call is what activates a
     // daemon that idle-exited, and a fresh instance restarts its counter: a
     // save built against the old counter would always be rejected as stale.
@@ -462,11 +449,11 @@ async fn save_library_versioned(
                 // either way.
                 let _ = evt_tx.send(DaemonEvent::LibraryChanged).await;
             }
-            Err(dbus_error_message(&e))
+            Err(dbus_error(&e))
         }
         Err(_) => {
             log::warn!("SaveLibrary timed out after {ACTION_TIMEOUT:?}");
-            Err(timed_out_message())
+            Err(DaemonError::TimedOut)
         }
     }
 }
@@ -485,10 +472,10 @@ async fn call<T: Send + 'static>(make: impl FnOnce(Reply<T>) -> DaemonCommand) -
 // ── Loop-side API ───────────────────────────────────────────────────────────
 
 /// Reads `games.toml` directly (read-only) off the loop.
-pub async fn load_library() -> Result<Vec<LibraryItem>, String> {
-    off_loop(read_library_from_disk)
+pub async fn load_library() -> Result<Vec<LibraryItem>, DaemonError> {
+    off_loop(|| read_library_from_disk().map_err(|e| DaemonError::Library(e.to_string())))
         .await
-        .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+        .unwrap_or(Err(DaemonError::BackgroundTaskFailed))
 }
 
 /// Reads settings directly (read-only). Settings are client-written.
@@ -510,23 +497,23 @@ pub async fn save_settings(settings: GlobalSettings) {
 /// Persists the library via the daemon (the only library writer). An `Err`
 /// carries the user-facing reason; a stale-version rejection has already
 /// triggered a UI reload by the time it surfaces here.
-pub async fn save_library(items: Vec<LibraryItem>) -> Result<(), String> {
+pub async fn save_library(items: Vec<LibraryItem>) -> Result<(), DaemonError> {
     let bytes = match leyen_model::library::serialize_library(&items) {
         Ok(text) => text.into_bytes(),
         Err(e) => {
             log::error!("save_library: serialize failed: {e}");
-            return Err(e);
+            return Err(DaemonError::Library(e.to_string()));
         }
     };
     call(|tx| DaemonCommand::SaveLibrary(bytes, tx))
         .await
-        .unwrap_or_else(|| Err(bridge_down_message()))
+        .unwrap_or_else(|| Err(bridge_down_error()))
 }
 
-pub async fn launch_game(leyen_id: &str) -> Result<(), String> {
+pub async fn launch_game(leyen_id: &str) -> Result<(), DaemonError> {
     call(|tx| DaemonCommand::Launch(leyen_id.to_string(), tx))
         .await
-        .unwrap_or_else(|| Err(bridge_down_message()))
+        .unwrap_or_else(|| Err(bridge_down_error()))
 }
 
 /// The programs running in prefixes; empty when the daemon does not answer.
@@ -537,16 +524,16 @@ pub async fn prefix_programs() -> Vec<PrefixProgram> {
         .unwrap_or_default()
 }
 
-pub async fn stop_prefix_program(unit: &str) -> Result<bool, String> {
+pub async fn stop_prefix_program(unit: &str) -> Result<bool, DaemonError> {
     call(|tx| DaemonCommand::StopProgram(unit.to_string(), tx))
         .await
-        .unwrap_or_else(|| Err(bridge_down_message()))
+        .unwrap_or_else(|| Err(bridge_down_error()))
 }
 
-pub async fn stop_game(leyen_id: &str) -> Result<bool, String> {
+pub async fn stop_game(leyen_id: &str) -> Result<bool, DaemonError> {
     call(|tx| DaemonCommand::Stop(leyen_id.to_string(), tx))
         .await
-        .unwrap_or_else(|| Err(bridge_down_message()))
+        .unwrap_or_else(|| Err(bridge_down_error()))
 }
 
 pub async fn running_games_snapshot() -> Vec<RunningGameSnapshot> {
@@ -573,7 +560,7 @@ pub async fn clear_logs() {
     let _ = call(DaemonCommand::ClearLogs).await;
 }
 
-pub async fn install_dep(prefix: &str, dep_id: &str, proton: &str) -> Result<String, String> {
+pub async fn install_dep(prefix: &str, dep_id: &str, proton: &str) -> Result<String, DaemonError> {
     call(|reply| DaemonCommand::InstallDep {
         prefix: prefix.to_string(),
         dep_id: dep_id.to_string(),
@@ -581,10 +568,14 @@ pub async fn install_dep(prefix: &str, dep_id: &str, proton: &str) -> Result<Str
         reply,
     })
     .await
-    .unwrap_or_else(|| Err(bridge_down_message()))
+    .unwrap_or_else(|| Err(bridge_down_error()))
 }
 
-pub async fn uninstall_dep(prefix: &str, dep_id: &str, proton: &str) -> Result<String, String> {
+pub async fn uninstall_dep(
+    prefix: &str,
+    dep_id: &str,
+    proton: &str,
+) -> Result<String, DaemonError> {
     call(|reply| DaemonCommand::UninstallDep {
         prefix: prefix.to_string(),
         dep_id: dep_id.to_string(),
@@ -592,7 +583,7 @@ pub async fn uninstall_dep(prefix: &str, dep_id: &str, proton: &str) -> Result<S
         reply,
     })
     .await
-    .unwrap_or_else(|| Err(bridge_down_message()))
+    .unwrap_or_else(|| Err(bridge_down_error()))
 }
 
 /// The dependency jobs in progress; empty when the daemon does not answer.
@@ -612,7 +603,7 @@ pub async fn cancel_dep(job_id: &str) -> bool {
 
 /// Starts `program` (`winecfg`, `regedit` or the path of a file) in `prefix`
 /// through the daemon, which tracks it until everything it started has ended.
-pub async fn run_in_prefix(prefix: &str, proton: &str, program: &str) -> Result<(), String> {
+pub async fn run_in_prefix(prefix: &str, proton: &str, program: &str) -> Result<(), DaemonError> {
     call(|reply| DaemonCommand::RunInPrefix {
         prefix: prefix.to_string(),
         proton: proton.to_string(),
@@ -620,14 +611,14 @@ pub async fn run_in_prefix(prefix: &str, proton: &str, program: &str) -> Result<
         reply,
     })
     .await
-    .unwrap_or_else(|| Err(bridge_down_message()))
+    .unwrap_or_else(|| Err(bridge_down_error()))
 }
 
 /// The error every action call collapses to when the bridge itself is gone
 /// (no command channel / reply dropped) rather than the daemon failing.
-fn bridge_down_message() -> String {
+fn bridge_down_error() -> DaemonError {
     log::warn!("daemon bridge unavailable: command could not be delivered");
-    daemon_unreachable_message()
+    DaemonError::Unreachable
 }
 
 /// Identity of a running set for change detection: which games, which

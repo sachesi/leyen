@@ -1298,6 +1298,7 @@ dependencies = [
  "meridian-i18n",
  "serde",
  "tempfile",
+ "thiserror",
  "toml",
  "uuid",
 ]
@@ -1318,6 +1319,7 @@ dependencies = [
  "pelite",
  "shlex",
  "tempfile",
+ "thiserror",
  "tokio",
  "toml",
  "uuid",

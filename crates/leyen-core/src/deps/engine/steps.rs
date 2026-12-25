@@ -8,15 +8,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use leyen_model::deps::{InstalledDependency, merge_unique_strings};
-use leyen_model::tr;
 use log::{info, warn};
 use sha2::{Digest, Sha256};
 use tokio::process::Command as AsyncCommand;
 
+use crate::deps::DepError;
 use crate::runtime::umu::{get_umu_run_path, get_winetricks_path};
 
 use super::runner::{
-    COMMAND_TIMEOUT_SECS, configure_umu_command_async, join_err, run_umu_command, stderr_tail,
+    COMMAND_TIMEOUT_SECS, configure_umu_command_async, run_umu_command, stderr_tail,
 };
 use super::snapshot::{forget_winetricks_verb, winetricks_logged, write_dll_overrides};
 
@@ -56,13 +56,13 @@ fn try_claim_cache_file(file_name: &str) -> Option<CacheFileGuard> {
 async fn claim_cache_file(
     file_name: &str,
     cancel: &Arc<AtomicBool>,
-) -> Result<CacheFileGuard, String> {
+) -> Result<CacheFileGuard, DepError> {
     loop {
         if let Some(guard) = try_claim_cache_file(file_name) {
             return Ok(guard);
         }
         if cancel.load(Ordering::Relaxed) {
-            return Err(tr!("dep-cancelled"));
+            return Err(DepError::Cancelled);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -148,7 +148,7 @@ pub async fn execute_dep_step(
     proton_path: &str,
     cache_dir: &str,
     cancel: &Arc<AtomicBool>,
-) -> Result<StepChanges, String> {
+) -> Result<StepChanges, DepError> {
     // Verify tokio runtime context for timeout/process drivers
     match tokio::runtime::Handle::try_current() {
         Ok(_) => info!(
@@ -164,10 +164,7 @@ pub async fn execute_dep_step(
             sha256,
         } => {
             if !url.starts_with("https://") {
-                return Err(format!(
-                    "Refusing to download '{}' from a non-HTTPS source",
-                    file_name
-                ));
+                return Err(DepError::NonHttpsDownload((*file_name).to_string()));
             }
 
             // Claimed for the whole exists-check + download + verify sequence
@@ -184,7 +181,7 @@ pub async fn execute_dep_step(
             let cached_ok = {
                 let d = dest.clone();
                 let expected = expected_sha.clone();
-                tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || -> Result<bool, DepError> {
                     if !d.exists() {
                         return Ok(false);
                     }
@@ -195,16 +192,13 @@ pub async fn execute_dep_step(
                                 "[dep] cached '{}' has a stale checksum; re-downloading",
                                 d.display()
                             );
-                            fs::remove_file(&d)
-                                .map_err(|e| format!("Failed to remove stale cached file: {e}"))?;
+                            fs::remove_file(&d).map_err(DepError::RemoveStaleCache)?;
                             Ok(false)
                         }
                         Err(e) => Err(e),
                     }
                 })
-                .await
-                .map_err(join_err)
-                .and_then(|r| r)?
+                .await??
             };
 
             if cached_ok {
@@ -214,17 +208,14 @@ pub async fn execute_dep_step(
 
             // Check cancel before starting download
             if cancel.load(Ordering::Relaxed) {
-                return Err(tr!("dep-cancelled"));
+                return Err(DepError::Cancelled);
             }
 
             info!("[dep] Downloading {} from {}", file_name, url);
             let cache_dir_clone = cache_dir.to_string();
             tokio::task::spawn_blocking(move || fs::create_dir_all(cache_dir_clone))
-                .await
-                .map_err(join_err)
-                .and_then(|r| {
-                    r.map_err(|err| format!("Failed to create dependency cache directory: {err}"))
-                })?;
+                .await?
+                .map_err(DepError::CacheDirCreate)?;
 
             // Download to a unique temp name and rename into place only after
             // the checksum matches, so `dest` is either absent or complete.
@@ -261,9 +252,7 @@ pub async fn execute_dep_step(
             ]);
 
             let output = {
-                let child = cmd
-                    .spawn()
-                    .map_err(|err| format!("Failed to spawn curl: {err}"))?;
+                let child = cmd.spawn().map_err(DepError::CurlSpawn)?;
                 let pid = child.id();
                 let wait_fut = child.wait_with_output();
                 tokio::pin!(wait_fut);
@@ -271,7 +260,7 @@ pub async fn execute_dep_step(
                 loop {
                     tokio::select! {
                         out = &mut wait_fut => {
-                            break out.map_err(|e| format!("Failed to run curl: {e}"))?;
+                            break out.map_err(DepError::CurlRun)?;
                         }
                         _ = tokio::time::sleep(Duration::from_millis(200)) => {
                             if cancel.load(Ordering::Relaxed) {
@@ -282,7 +271,7 @@ pub async fn execute_dep_step(
                                 }
                                 let _ = (&mut wait_fut).await;
                                 let _ = tokio::fs::remove_file(&temp).await;
-                                return Err(tr!("dep-cancelled"));
+                                return Err(DepError::Cancelled);
                             }
                         }
                     }
@@ -291,29 +280,28 @@ pub async fn execute_dep_step(
 
             if !output.status.success() {
                 let _ = tokio::fs::remove_file(&temp).await;
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(format!(
-                    "Download failed for {}: {}",
-                    file_name,
-                    stderr.trim()
-                ));
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(DepError::DownloadFailed {
+                    file_name: (*file_name).to_string(),
+                    stderr,
+                });
             }
             info!("[dep] Downloaded {}", file_name);
 
             info!("[dep] Verifying SHA256 for {}", file_name);
             let file_name = *file_name;
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
+            tokio::task::spawn_blocking(move || -> Result<(), DepError> {
                 match verify_sha256(&temp, &expected_sha) {
                     Ok(true) => fs::rename(&temp, &dest).map_err(|e| {
                         let _ = fs::remove_file(&temp);
-                        format!("Failed to move downloaded file into the cache: {e}")
+                        DepError::MoveDownloadToCache(e)
                     }),
                     Ok(false) => {
                         let _ = fs::remove_file(&temp);
-                        Err(format!(
-                            "Checksum mismatch for {}: expected {}; download rejected",
-                            file_name, expected_sha
-                        ))
+                        Err(DepError::ChecksumMismatch {
+                            file_name: file_name.to_string(),
+                            expected: expected_sha,
+                        })
                     }
                     Err(e) => {
                         let _ = fs::remove_file(&temp);
@@ -321,9 +309,7 @@ pub async fn execute_dep_step(
                     }
                 }
             })
-            .await
-            .map_err(join_err)
-            .and_then(|r| r)?;
+            .await??;
             info!("[dep] SHA256 verified for {}", file_name);
 
             Ok(StepChanges::default())
@@ -357,14 +343,11 @@ pub async fn execute_dep_step(
             let exit_code = output.status.code();
             info!("[dep] {} completed (exit code: {:?})", file_name, exit_code);
             if !output.status.success() && exit_code != Some(3010) {
-                return Err(format!(
-                    "Installer '{}' failed (code {}): {}",
-                    file_name,
-                    exit_code
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    stderr_tail(&output.stderr)
-                ));
+                return Err(DepError::InstallerFailed {
+                    file_name: (*file_name).to_string(),
+                    exit_code,
+                    stderr: stderr_tail(&output.stderr),
+                });
             }
 
             if exit_code == Some(3010) {
@@ -400,12 +383,11 @@ pub async fn execute_dep_step(
                 file_name, exit_code
             );
             if !output.status.success() && exit_code != Some(3010) {
-                return Err(format!(
-                    "MSI install '{}' failed (code {:?}): {}",
-                    file_name,
+                return Err(DepError::MsiInstallFailed {
+                    file_name: (*file_name).to_string(),
                     exit_code,
-                    stderr_tail(&output.stderr)
-                ));
+                    stderr: stderr_tail(&output.stderr),
+                });
             }
 
             if exit_code == Some(3010) {
@@ -448,9 +430,7 @@ pub async fn execute_dep_step(
                 let prefix = prefix_path.to_string();
                 let verb = verb.clone();
                 tokio::task::spawn_blocking(move || forget_winetricks_verb(&prefix, &verb))
-                    .await
-                    .map_err(join_err)
-                    .and_then(|r| r)?;
+                    .await??;
             }
             let output = {
                 let mut cmd = AsyncCommand::new(get_umu_run_path());
@@ -469,16 +449,13 @@ pub async fn execute_dep_step(
             let logged = {
                 let prefix = prefix_path.to_string();
                 let verb = verb.clone();
-                tokio::task::spawn_blocking(move || winetricks_logged(&prefix, &verb))
-                    .await
-                    .map_err(join_err)?
+                tokio::task::spawn_blocking(move || winetricks_logged(&prefix, &verb)).await?
             };
             if !output.status.success() || !logged {
-                return Err(format!(
-                    "winetricks '{}' failed: {}",
-                    verb,
-                    stderr_tail(&output.stderr)
-                ));
+                return Err(DepError::WinetricksFailed {
+                    verb: verb.clone(),
+                    stderr: stderr_tail(&output.stderr),
+                });
             }
             info!("[dep] winetricks {} completed", verb);
             Ok(StepChanges::default())
@@ -503,7 +480,7 @@ pub async fn execute_dep_step(
 
             if !verified {
                 warn!("[dep] Verification failed: {}", description);
-                return Err(format!("Verification failed: {}", description));
+                return Err(DepError::VerificationFailed((*description).to_string()));
             }
             info!("[dep] Verified: {}", description);
             Ok(StepChanges::default())
@@ -512,15 +489,12 @@ pub async fn execute_dep_step(
 }
 
 /// Streams `path` through SHA-256 and compares with `expected` (hex).
-fn verify_sha256(path: &Path, expected: &str) -> Result<bool, String> {
-    let mut file =
-        fs::File::open(path).map_err(|err| format!("Failed to open downloaded file: {err}"))?;
+fn verify_sha256(path: &Path, expected: &str) -> Result<bool, DepError> {
+    let mut file = fs::File::open(path).map_err(DepError::DownloadFileOpen)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 8192];
     loop {
-        let n = file
-            .read(&mut buffer)
-            .map_err(|err| format!("Failed to read downloaded file: {err}"))?;
+        let n = file.read(&mut buffer).map_err(DepError::DownloadFileRead)?;
         if n == 0 {
             break;
         }

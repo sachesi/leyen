@@ -13,6 +13,7 @@ use meridian_toolkit::prelude::*;
 use crate::app::Message;
 use crate::daemon;
 use crate::desktop::{create_game_desktop_entry, update_game_desktop_entry_if_present};
+use crate::error::WindowError;
 use crate::form::{
     Edit, Env, Field, IconBackup, NETWORK_CHOICES, PrefixSuggestion, ProtonChoices,
     apply_game_icon, browse, folders_row, network_row,
@@ -396,9 +397,9 @@ impl GameForm {
 
     /// Where the prefix tools act: the game's own prefix, with its Proton, the
     /// group's, or the default one, in that order.
-    pub fn tool_target(&self) -> Result<ToolTarget, String> {
+    pub fn tool_target(&self) -> Result<ToolTarget, WindowError> {
         if self.prefix.trim().is_empty() {
-            return Err(tr!("custom-game-prefix-required"));
+            return Err(WindowError::CustomGamePrefixRequired);
         }
         let chosen = self.chosen_proton();
         let group_proton = self
@@ -662,14 +663,14 @@ impl GameSave {
 
     /// Writes the game into the library. Returns the message for the window, or
     /// the reason it failed.
-    pub async fn write(self) -> Result<String, String> {
+    pub async fn write(self) -> Result<String, WindowError> {
         let form = self.form;
         let title = form.title.trim().to_string();
         let exe = form.exe.clone();
         let game_dir = form.game_dir.trim().to_string();
         let proton = form.chosen_proton();
         if !crate::form::proton_exists(proton.clone()).await {
-            return Err(tr!("proton-path-missing"));
+            return Err(WindowError::ProtonPathMissing);
         }
         let mut items = daemon::load_library().await?;
         let original = form.original.clone();
@@ -738,20 +739,20 @@ impl GameSave {
                     || !insert_game(&mut items, target_group_id.as_deref(), game.clone())
                 {
                     icon_backup.restore().await;
-                    return Err(tr!("failed-move-game-group"));
+                    return Err(WindowError::MoveGameGroupFailed);
                 }
             } else if !replace_game(&mut items, &game) {
                 icon_backup.restore().await;
-                return Err(tr!("game-not-found"));
+                return Err(WindowError::GameNotFound);
             }
         } else if !insert_game(&mut items, target_group_id.as_deref(), game.clone()) {
             icon_backup.restore().await;
-            return Err(tr!("failed-add-game-group"));
+            return Err(WindowError::AddGameGroupFailed);
         }
 
         if let Err(reason) = daemon::save_library(items).await {
             icon_backup.restore().await;
-            return Err(reason);
+            return Err(reason.into());
         }
 
         // A new game gets a menu entry; an edited one updates the entry it has.
@@ -759,12 +760,12 @@ impl GameSave {
             update_game_desktop_entry_if_present(game, target_group)
                 .await
                 .err()
-                .map(|err| tr!("failed-update-menu-entry", error = &err))
+                .map(|err| tr!("failed-update-menu-entry", error = err.to_string()))
         } else {
             create_game_desktop_entry(game, target_group)
                 .await
                 .err()
-                .map(|err| tr!("failed-create-menu-entry", error = &err))
+                .map(|err| tr!("failed-create-menu-entry", error = err.to_string()))
         };
         notices.extend(menu_entry);
 

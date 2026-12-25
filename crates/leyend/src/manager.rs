@@ -105,6 +105,74 @@ impl Manager {
             .await;
     }
 
+    async fn start_dep_job(
+        &self,
+        prefix: &str,
+        dep_id: &str,
+        proton_path: &str,
+        install: bool,
+    ) -> Result<String, leyen_ipc::Error> {
+        let _work = ActivityGuard::new();
+        self.touch();
+        self.wait_recovered().await;
+        let Some(conn) = self.connection() else {
+            return Err(leyen_ipc::Error::Failed(
+                "The daemon is still starting; try again shortly".to_string(),
+            ));
+        };
+        let action = if install { "install" } else { "uninstall" };
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            // Check-and-insert under one lock: `launch_game` checks `dep_jobs`
+            // under the same lock, so a launch cannot slip in between the
+            // running check and the job becoming visible.
+            let mut jobs = self.dep_jobs.lock().map_err(|_| poisoned_lock_error())?;
+            if leyen_core::prefix_tool::any_running() {
+                return Err(dep_job_refused(
+                    prefix,
+                    dep_id,
+                    format!("Cannot {action} dependencies while a program runs in a prefix"),
+                ));
+            }
+            if leyen_core::launch::is_any_game_running()
+                || LAUNCHES_IN_FLIGHT.load(Ordering::SeqCst) > 0
+            {
+                return Err(dep_job_refused(
+                    prefix,
+                    dep_id,
+                    format!("Cannot {action} dependencies while a game is running"),
+                ));
+            }
+            if jobs.len() >= MAX_DEP_JOBS {
+                return Err(dep_job_refused(
+                    prefix,
+                    dep_id,
+                    format!("Too many dependency operations in progress (max {MAX_DEP_JOBS})"),
+                ));
+            }
+            jobs.insert(
+                job_id.clone(),
+                DepJob {
+                    cancel: cancel.clone(),
+                    prefix: prefix.to_string(),
+                    dep_id: dep_id.to_string(),
+                    install,
+                },
+            );
+        }
+        self.spawn_dep_job(
+            conn,
+            job_id.clone(),
+            prefix,
+            dep_id,
+            proton_path,
+            cancel,
+            install,
+        );
+        Ok(job_id)
+    }
+
     /// Spawns a dependency install/uninstall job: progress → `DepProgress`,
     /// terminal result → `DepFinished`.
     #[allow(clippy::too_many_arguments)]
@@ -360,64 +428,7 @@ impl Manager {
         dep_id: &str,
         proton_path: &str,
     ) -> Result<String, leyen_ipc::Error> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        self.wait_recovered().await;
-        let Some(conn) = self.connection() else {
-            return Err(leyen_ipc::Error::Failed(
-                "The daemon is still starting; try again shortly".to_string(),
-            ));
-        };
-        let job_id = uuid::Uuid::new_v4().to_string();
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            // Check-and-insert under one lock: `launch_game` checks `dep_jobs`
-            // under the same lock, so a launch can't slip in between the
-            // running check and the job becoming visible.
-            let mut jobs = self.dep_jobs.lock().map_err(|_| poisoned_lock_error())?;
-            if leyen_core::prefix_tool::any_running() {
-                return Err(dep_job_refused(
-                    prefix,
-                    dep_id,
-                    "Cannot install dependencies while a program runs in a prefix".to_string(),
-                ));
-            }
-            if leyen_core::launch::is_any_game_running()
-                || LAUNCHES_IN_FLIGHT.load(Ordering::SeqCst) > 0
-            {
-                return Err(dep_job_refused(
-                    prefix,
-                    dep_id,
-                    "Cannot install dependencies while a game is running".to_string(),
-                ));
-            }
-            if jobs.len() >= MAX_DEP_JOBS {
-                return Err(dep_job_refused(
-                    prefix,
-                    dep_id,
-                    format!("Too many dependency operations in progress (max {MAX_DEP_JOBS})"),
-                ));
-            }
-            jobs.insert(
-                job_id.clone(),
-                DepJob {
-                    cancel: cancel.clone(),
-                    prefix: prefix.to_string(),
-                    dep_id: dep_id.to_string(),
-                    install: true,
-                },
-            );
-        }
-        self.spawn_dep_job(
-            conn,
-            job_id.clone(),
-            prefix,
-            dep_id,
-            proton_path,
-            cancel,
-            true,
-        );
-        Ok(job_id)
+        self.start_dep_job(prefix, dep_id, proton_path, true).await
     }
 
     async fn uninstall_dep(
@@ -426,62 +437,7 @@ impl Manager {
         dep_id: &str,
         proton_path: &str,
     ) -> Result<String, leyen_ipc::Error> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        self.wait_recovered().await;
-        let Some(conn) = self.connection() else {
-            return Err(leyen_ipc::Error::Failed(
-                "The daemon is still starting; try again shortly".to_string(),
-            ));
-        };
-        let job_id = uuid::Uuid::new_v4().to_string();
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            // Same atomic check-and-insert as `install_dep`.
-            let mut jobs = self.dep_jobs.lock().map_err(|_| poisoned_lock_error())?;
-            if leyen_core::prefix_tool::any_running() {
-                return Err(dep_job_refused(
-                    prefix,
-                    dep_id,
-                    "Cannot uninstall dependencies while a program runs in a prefix".to_string(),
-                ));
-            }
-            if leyen_core::launch::is_any_game_running()
-                || LAUNCHES_IN_FLIGHT.load(Ordering::SeqCst) > 0
-            {
-                return Err(dep_job_refused(
-                    prefix,
-                    dep_id,
-                    "Cannot uninstall dependencies while a game is running".to_string(),
-                ));
-            }
-            if jobs.len() >= MAX_DEP_JOBS {
-                return Err(dep_job_refused(
-                    prefix,
-                    dep_id,
-                    format!("Too many dependency operations in progress (max {MAX_DEP_JOBS})"),
-                ));
-            }
-            jobs.insert(
-                job_id.clone(),
-                DepJob {
-                    cancel: cancel.clone(),
-                    prefix: prefix.to_string(),
-                    dep_id: dep_id.to_string(),
-                    install: false,
-                },
-            );
-        }
-        self.spawn_dep_job(
-            conn,
-            job_id.clone(),
-            prefix,
-            dep_id,
-            proton_path,
-            cancel,
-            false,
-        );
-        Ok(job_id)
+        self.start_dep_job(prefix, dep_id, proton_path, false).await
     }
 
     async fn cancel_dep(&self, job_id: &str) -> bool {

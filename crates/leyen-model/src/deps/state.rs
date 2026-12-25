@@ -181,5 +181,12 @@ pub fn find_installed_dependents(state: &PrefixDependencyState, dep_id: &str) ->
         .collect()
 }
 
+/// Returns the sorted union of `existing` and `additional` with duplicates removed.
+pub fn merge_unique_strings(existing: &[String], additional: &[String]) -> Vec<String> {
+    let mut merged: BTreeSet<String> = existing.iter().cloned().collect();
+    merged.extend(additional.iter().cloned());
+    merged.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests;

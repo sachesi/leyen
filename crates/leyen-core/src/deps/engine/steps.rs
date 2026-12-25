@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use leyen_model::deps::InstalledDependency;
+use leyen_model::deps::{InstalledDependency, merge_unique_strings};
 use leyen_model::tr;
 use log::{info, warn};
 use sha2::{Digest, Sha256};
@@ -536,10 +536,4 @@ fn split_csv_values(values: &str) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(|value| value.to_string())
         .collect()
-}
-
-fn merge_unique_strings(existing: &[String], additional: &[String]) -> Vec<String> {
-    let mut merged: BTreeSet<String> = existing.iter().cloned().collect();
-    merged.extend(additional.iter().cloned());
-    merged.into_iter().collect()
 }

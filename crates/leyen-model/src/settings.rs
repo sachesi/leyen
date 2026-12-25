@@ -6,60 +6,16 @@
 //! a flock + atomic temp-rename.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::path::Path;
-use std::thread::sleep;
 use std::time::Duration;
 
 use crate::models::{GLOBAL_SETTINGS_VERSION, GlobalSettings};
-use crate::paths::{get_config_dir, get_settings_path};
+use crate::paths::{FlockGuard, get_config_dir, get_settings_path};
 use crate::runtime::detect_proton_versions;
 
 fn settings_lock_path() -> std::path::PathBuf {
     get_config_dir().join(".settings.lock")
-}
-
-struct FlockGuard {
-    file: File,
-}
-
-impl FlockGuard {
-    fn lock(path: &Path, timeout: Duration) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
-        let fd = file.as_raw_fd();
-        let start = std::time::Instant::now();
-        loop {
-            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Self { file });
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::WouldBlock {
-                return Err(err);
-            }
-            if start.elapsed() >= timeout {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "settings lock timeout",
-                ));
-            }
-            sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
 }
 
 /// Reads `settings.toml` (defaults if absent), merging freshly-detected Proton

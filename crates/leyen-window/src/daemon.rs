@@ -9,8 +9,8 @@
 mod signals;
 
 use std::future::Future;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use futures_util::StreamExt;
 use zbus::Connection;
@@ -104,6 +104,16 @@ static LIBRARY_VERSION: AtomicU64 = AtomicU64::new(1);
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Timeout for state-changing daemon calls (launch can do real work inline).
 const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Bounds queued UI-to-daemon commands so a stalled or reconnecting bridge
+/// cannot grow memory unboundedly while leaving headroom for interactive bursts.
+const CMD_CHANNEL_CAP: usize = 64;
+/// Bounds daemon-to-UI signal events; high-rate signal streams already coalesce
+/// in `leyend`, so 256 events leave headroom without unbounded allocation.
+const EVT_CHANNEL_CAP: usize = 256;
+/// Caps concurrent D-Bus command handler tasks spawned by the bridge thread so
+/// command bursts cannot spawn unbounded tokio tasks while slow actions still
+/// run alongside read-only queries.
+const MAX_CONCURRENT_COMMANDS: usize = 16;
 
 /// The daemon's error from a failed method call, without the D-Bus error-name
 /// noise. The bus's own errors all mean the daemon is out of reach.
@@ -148,14 +158,36 @@ pub fn events() -> async_channel::Receiver<DaemonEvent> {
     EVENTS
         .get()
         .cloned()
-        .unwrap_or_else(|| async_channel::unbounded().1)
+        .unwrap_or_else(|| async_channel::bounded(1).1)
+}
+
+struct BridgeChannels {
+    cmd_tx: async_channel::Sender<DaemonCommand>,
+    cmd_rx: async_channel::Receiver<DaemonCommand>,
+    evt_tx: async_channel::Sender<DaemonEvent>,
+    evt_rx: async_channel::Receiver<DaemonEvent>,
+}
+
+fn bridge_channels() -> BridgeChannels {
+    let (cmd_tx, cmd_rx) = async_channel::bounded(CMD_CHANNEL_CAP);
+    let (evt_tx, evt_rx) = async_channel::bounded(EVT_CHANNEL_CAP);
+    BridgeChannels {
+        cmd_tx,
+        cmd_rx,
+        evt_tx,
+        evt_rx,
+    }
 }
 
 /// Starts the bridge thread, whose events [`events`] gives. Call once at
 /// startup, before the window is built.
 pub fn start() {
-    let (cmd_tx, cmd_rx) = async_channel::unbounded::<DaemonCommand>();
-    let (evt_tx, evt_rx) = async_channel::unbounded::<DaemonEvent>();
+    let BridgeChannels {
+        cmd_tx,
+        cmd_rx,
+        evt_tx,
+        evt_rx,
+    } = bridge_channels();
     if CMD_TX.set(cmd_tx).is_err() || EVENTS.set(evt_rx).is_err() {
         return;
     }
@@ -217,11 +249,39 @@ async fn bridge_main(
         LIBRARY_VERSION.store(version, Ordering::SeqCst);
     }
 
-    while let Ok(cmd) = cmd_rx.recv().await {
+    dispatch_commands(cmd_rx, MAX_CONCURRENT_COMMANDS, move |cmd| {
         let proxy = proxy.clone();
         let evt_tx = evt_tx.clone();
-        // Handle concurrently so a slow call (e.g. LaunchGame) doesn't stall others.
-        tokio::spawn(async move { handle_command(&proxy, &evt_tx, cmd).await });
+        async move { handle_command(&proxy, &evt_tx, cmd).await }
+    })
+    .await;
+}
+
+async fn dispatch_commands<C, F, Fut>(
+    cmd_rx: async_channel::Receiver<C>,
+    max_concurrent: usize,
+    handler: F,
+) where
+    C: Send + 'static,
+    F: Fn(C) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+    let handler = Arc::new(handler);
+    loop {
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            break;
+        };
+        let Ok(cmd) = cmd_rx.recv().await else {
+            break;
+        };
+        let handler = Arc::clone(&handler);
+        // Handle concurrently up to `max_concurrent` so slow calls do not stall
+        // others without allowing unbounded task spawns.
+        tokio::spawn(async move {
+            let _permit = permit;
+            handler(cmd).await;
+        });
     }
 }
 
@@ -463,10 +523,20 @@ async fn save_library_versioned(
 /// reconnect (commands queue) so a spinner can never wait forever.
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
-async fn call<T: Send + 'static>(make: impl FnOnce(Reply<T>) -> DaemonCommand) -> Option<T> {
+async fn call_with_tx<T: Send + 'static>(
+    cmd_tx: &async_channel::Sender<DaemonCommand>,
+    make: impl FnOnce(Reply<T>) -> DaemonCommand,
+) -> Option<T> {
     let (tx, rx) = async_channel::bounded(1);
-    CMD_TX.get()?.send(make(tx)).await.ok()?;
-    meridian_loop::within(CALL_TIMEOUT, rx.recv()).await?.ok()
+    cmd_tx.send(make(tx)).await.ok()?;
+    rx.recv().await.ok()
+}
+
+async fn call<T: Send + 'static>(make: impl FnOnce(Reply<T>) -> DaemonCommand) -> Option<T> {
+    let cmd_tx = CMD_TX.get()?;
+    meridian_loop::within(CALL_TIMEOUT, call_with_tx(cmd_tx, make))
+        .await
+        .flatten()
 }
 
 // ── Loop-side API ───────────────────────────────────────────────────────────
@@ -653,3 +723,6 @@ pub async fn off_loop<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static)
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

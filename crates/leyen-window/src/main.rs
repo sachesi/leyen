@@ -72,6 +72,7 @@ fn main() -> std::process::ExitCode {
             title: tr!("section-library"),
             shortcuts: vec![
                 (tr!("search-games"), vec!["<Control>f".to_owned()]),
+                (tr!("clear-search"), vec!["Escape".to_owned()]),
                 (tr!("add-game"), vec!["<Control>n".to_owned()]),
                 (tr!("add-group"), vec!["<Control><Shift>n".to_owned()]),
             ],

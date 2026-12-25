@@ -206,6 +206,9 @@ impl Leyen {
             let mut library = Vec::new();
             if !self.shelf.items.is_empty() {
                 library.push((tr!("search-games"), vec!["<Control>f".to_owned()]));
+                if self.screens.is_empty() {
+                    library.push((tr!("clear-search"), vec!["Escape".to_owned()]));
+                }
             }
             library.push((tr!("add-game"), vec!["<Control>n".to_owned()]));
             library.push((tr!("add-group"), vec!["<Control><Shift>n".to_owned()]));

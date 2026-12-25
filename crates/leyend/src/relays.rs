@@ -99,6 +99,65 @@ pub(crate) async fn run_sessions_relay<F, Fut>(
     }
 }
 
+/// Coalesced progress payload emitted over D-Bus as `DepProgress`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DepProgressUpdate {
+    pub(crate) fraction: f64,
+    pub(crate) msg: String,
+}
+
+/// Builds the synchronous progress callback passed into `leyen_core::deps`
+/// that publishes the latest update into a `watch` channel without spawning.
+pub(crate) fn dep_progress_callback(
+    tx: tokio::sync::watch::Sender<Option<DepProgressUpdate>>,
+) -> impl Fn(usize, usize, String) + Send + Sync + 'static {
+    move |step: usize, total: usize, msg: String| {
+        let fraction = if total > 0 {
+            step as f64 / total as f64
+        } else {
+            0.0
+        };
+        let _ = tx.send(Some(DepProgressUpdate { fraction, msg }));
+    }
+}
+
+/// Forwards coalesced dependency progress updates in strict order until the
+/// sender closes and the last pending update has been emitted.
+pub(crate) async fn run_dep_progress_relay<F, Fut>(
+    mut rx: tokio::sync::watch::Receiver<Option<DepProgressUpdate>>,
+    mut emit: F,
+) where
+    F: FnMut(DepProgressUpdate) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while rx.changed().await.is_ok() {
+        let update = rx.borrow_and_update().clone();
+        if let Some(update) = update {
+            emit(update).await;
+        }
+    }
+}
+
+/// Runs a dependency job alongside a single serialized progress relay and waits
+/// for all progress signals to drain before emitting the terminal completion.
+pub(crate) async fn run_dep_job_lifecycle<JobFut, T, EmitProgress, PFut, EmitFinished, FFut>(
+    progress_rx: tokio::sync::watch::Receiver<Option<DepProgressUpdate>>,
+    job: JobFut,
+    emit_progress: EmitProgress,
+    emit_finished: EmitFinished,
+) where
+    JobFut: std::future::Future<Output = T>,
+    EmitProgress: FnMut(DepProgressUpdate) -> PFut + Send + 'static,
+    PFut: std::future::Future<Output = ()> + Send + 'static,
+    EmitFinished: FnOnce(T) -> FFut,
+    FFut: std::future::Future<Output = ()>,
+{
+    let relay = tokio::spawn(run_dep_progress_relay(progress_rx, emit_progress));
+    let result = job.await;
+    let _ = relay.await;
+    emit_finished(result).await;
+}
+
 /// Forwards coalesced prefix-program snapshots from `rx` through `emit`,
 /// notifying `idle` whenever no prefix program is running.
 pub(crate) async fn run_programs_relay<F, Fut>(

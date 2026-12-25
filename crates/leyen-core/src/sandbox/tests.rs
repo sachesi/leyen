@@ -655,3 +655,26 @@ fn umu_can_replace_its_runtime_and_keep_it() {
             .exists()
     );
 }
+
+#[test]
+fn validate_prefix_path_rejects_empty_relative_parent_protected_and_symlinks() {
+    assert!(super::validate_prefix_path("").is_err());
+    assert!(super::validate_prefix_path("relative/prefix").is_err());
+    assert!(super::validate_prefix_path("/tmp/foo/../bar").is_err());
+    assert!(super::validate_prefix_path("/").is_err());
+    if let Ok(home) = std::env::var("HOME") {
+        assert!(super::validate_prefix_path(&home).is_err());
+    }
+    let config_sub = leyen_model::paths::get_config_dir().join("escaped-prefix");
+    assert!(super::validate_prefix_path(&config_sub.to_string_lossy()).is_err());
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let valid = temp.path().join("new-prefix");
+    assert!(super::validate_prefix_path(&valid.to_string_lossy()).is_ok());
+
+    let link = temp.path().join("link-to-etc");
+    std::os::unix::fs::symlink("/etc", &link).expect("symlink");
+    assert!(super::validate_prefix_path(&link.to_string_lossy()).is_err());
+    let via_link = link.join("nested");
+    assert!(super::validate_prefix_path(&via_link.to_string_lossy()).is_err());
+}

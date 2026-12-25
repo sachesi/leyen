@@ -1,6 +1,6 @@
 use leyen_model::tr;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -195,17 +195,14 @@ impl FlockGuard {
             .write(true)
             .truncate(false)
             .open(path)?;
-        let fd = file.as_raw_fd();
 
         let start = std::time::Instant::now();
+        let mut backoff = Duration::from_millis(5);
         loop {
-            let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if result == 0 {
-                return Ok(Self { file });
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::WouldBlock {
-                return Err(err);
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(err)) => return Err(err),
             }
             if start.elapsed() >= timeout {
                 return Err(io::Error::new(
@@ -217,14 +214,15 @@ impl FlockGuard {
                     ),
                 ));
             }
-            sleep(Duration::from_millis(50));
+            sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_millis(50));
         }
     }
 }
 
 impl Drop for FlockGuard {
     fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        let _ = self.file.unlock();
     }
 }
 
@@ -716,8 +714,14 @@ static RUNNING_SESSIONS_VERSION_CACHE: AtomicU64 = AtomicU64::new(0);
 static SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Lock-free mirror of "is any game running", kept in sync with the snapshot
-/// cache by the monitor. Lets callers check without taking the `RwLock`.
+/// cache by the monitor.
 static ANY_GAME_RUNNING: AtomicBool = AtomicBool::new(false);
+
+static MONITOR_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn monitor_wake() -> &'static tokio::sync::Notify {
+    MONITOR_WAKE.get_or_init(tokio::sync::Notify::new)
+}
 
 /// Notified (on the tokio runtime) whenever running-session state is
 /// republished. The daemon installs an emitter here to drive `SessionsChanged`;
@@ -823,6 +827,9 @@ fn publish_sessions(sessions: &[RunningGameSession]) {
     // Release pairs with the Acquire load in running_games_version so a reader
     // seeing the new version also sees the new snapshot.
     RUNNING_SESSIONS_VERSION_CACHE.store(version, Ordering::Release);
+    if any_running {
+        monitor_wake().notify_one();
+    }
 
     if let Some(listener) = SESSIONS_LISTENER.get() {
         listener(snapshots);
@@ -837,34 +844,46 @@ pub fn start_running_sessions_monitor() {
     tokio::spawn(async move {
         let mut consecutive_errors: u32 = 0;
         let mut ticks: u32 = 0;
+        let mut had_sessions = true;
         loop {
-            // About every half minute, and first at startup, for holders a
-            // crashed daemon or a lingering launcher left behind.
+            let wake = monitor_wake().notified();
             if ticks.is_multiple_of(15) {
                 crate::sandbox::release_idle_namespaces().await;
             }
             ticks = ticks.wrapping_add(1);
-            match synchronize_running_sessions_seq().await {
+            let active = match synchronize_running_sessions_seq().await {
                 Ok((sessions, seq)) => {
+                    let is_empty = sessions.is_empty();
                     publish_sessions_seq(&sessions, seq);
                     consecutive_errors = 0;
+                    !is_empty
                 }
                 Err(e) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     warn!("Session monitor sync failed (attempt {consecutive_errors}): {e}");
-                    // After repeated failures the cached snapshot is stale and may
-                    // show phantom "running" games forever. Clear it so the UI
-                    // reflects unknown-but-empty rather than a frozen state.
                     if consecutive_errors == 3 {
                         publish_sessions(&[]);
                     }
+                    true
                 }
+            };
+            if !active && consecutive_errors == 0 {
+                if had_sessions {
+                    crate::sandbox::release_idle_namespaces().await;
+                    had_sessions = false;
+                }
+                ticks = 0;
+                wake.await;
+                continue;
             }
+            had_sessions = true;
             let base_delay = 2;
             let max_backoff = 30;
-            let delay = base_delay * (1u64 << consecutive_errors.min(4));
-            let delay = delay.min(max_backoff);
-            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            let delay = (base_delay * (1u64 << consecutive_errors.min(4))).min(max_backoff);
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
+                _ = wake => {}
+            }
         }
     });
 }
@@ -2397,12 +2416,15 @@ async fn finish_launch(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::time::Duration;
+
     use super::{
-        LaunchClaim, MAX_OUTPUT_LINE, PidUniverse, PrefixOccupant, ProcInfo, Process, ProcessKind,
-        RunningGameSession, active_from_exit_code, cgroup_within, claim_session_finalize,
-        current_epoch_seconds, for_each_output_line, in_scope, mark_session_finalized, occupant,
-        process_kind, session_finalize_done, session_game_pids, session_is_live,
-        signal_pid_in_cgroups,
+        FlockGuard, LaunchClaim, MAX_OUTPUT_LINE, PidUniverse, PrefixOccupant, ProcInfo, Process,
+        ProcessKind, RunningGameSession, active_from_exit_code, cgroup_within,
+        claim_session_finalize, current_epoch_seconds, for_each_output_line, in_scope,
+        mark_session_finalized, occupant, process_kind, session_finalize_done, session_game_pids,
+        session_is_live, signal_pid_in_cgroups,
     };
 
     #[test]
@@ -2682,5 +2704,19 @@ mod tests {
             session_finalize_done(&key),
             "a losing late claim must not clobber the finalized flag"
         );
+    }
+
+    #[test]
+    fn flock_guard_blocks_second_holder_until_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock_path = dir.path().join(".running.lock");
+        let first = FlockGuard::lock(&lock_path, Duration::from_millis(100)).expect("first lock");
+        let err = FlockGuard::lock(&lock_path, Duration::from_millis(30))
+            .err()
+            .expect("second lock must time out while first is held");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(first);
+        FlockGuard::lock(&lock_path, Duration::from_millis(100))
+            .expect("lock must succeed after drop");
     }
 }

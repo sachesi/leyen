@@ -152,11 +152,10 @@ pub fn get_umu_run_path() -> String {
         .clone()
 }
 
-/// `true` when `umu-run` is actually available (system PATH or local install).
-/// A hit is cached for 1s — avoids a `which`-style probe on hot paths.
-pub fn is_umu_run_available() -> bool {
-    static CACHE: OnceLock<RwLock<(bool, Instant)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| {
+/// Caches positive probe hits for 1 s so hot paths skip repeated PATH/stat
+/// checks while misses re-probe immediately after a download finishes.
+fn cached_available(cache: &OnceLock<RwLock<(bool, Instant)>>, probe: fn() -> bool) -> bool {
+    let entry = cache.get_or_init(|| {
         RwLock::new((
             false,
             Instant::now()
@@ -164,18 +163,24 @@ pub fn is_umu_run_available() -> bool {
                 .unwrap_or_else(Instant::now),
         ))
     });
-    // Only a hit is reused: a miss cached across a download would outlive it.
-    if let Ok(guard) = cache.read()
+    if let Ok(guard) = entry.read()
         && guard.0
         && guard.1.elapsed() < Duration::from_secs(1)
     {
         return true;
     }
-    let result = is_umu_run_available_impl();
-    if let Ok(mut guard) = cache.write() {
-        *guard = (result, Instant::now());
+    let available = probe();
+    if let Ok(mut guard) = entry.write() {
+        *guard = (available, Instant::now());
     }
-    result
+    available
+}
+
+/// `true` when `umu-run` is actually available (system PATH or local install).
+/// A hit is cached for 1s — avoids a `which`-style probe on hot paths.
+pub fn is_umu_run_available() -> bool {
+    static CACHE: OnceLock<RwLock<(bool, Instant)>> = OnceLock::new();
+    cached_available(&CACHE, is_umu_run_available_impl)
 }
 
 fn is_umu_run_available_impl() -> bool {
@@ -226,26 +231,7 @@ pub fn get_winetricks_path() -> String {
 /// A hit is cached for 1s.
 pub fn is_winetricks_available() -> bool {
     static CACHE: OnceLock<RwLock<(bool, Instant)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| {
-        RwLock::new((
-            false,
-            Instant::now()
-                .checked_sub(Duration::from_secs(2))
-                .unwrap_or_else(Instant::now),
-        ))
-    });
-    // Only a hit is reused: a miss cached across a download would outlive it.
-    if let Ok(guard) = cache.read()
-        && guard.0
-        && guard.1.elapsed() < Duration::from_secs(1)
-    {
-        return true;
-    }
-    let result = is_winetricks_available_impl();
-    if let Ok(mut guard) = cache.write() {
-        *guard = (result, Instant::now());
-    }
-    result
+    cached_available(&CACHE, is_winetricks_available_impl)
 }
 
 fn is_winetricks_available_impl() -> bool {

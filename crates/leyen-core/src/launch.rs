@@ -34,8 +34,7 @@ pub use spawn::launch_game_headless;
 
 #[cfg(test)]
 use registry::{
-    FlockGuard, claim_session_finalize, current_epoch_seconds, mark_session_finalized,
-    session_finalize_done,
+    claim_session_finalize, current_epoch_seconds, mark_session_finalized, session_finalize_done,
 };
 #[cfg(test)]
 use scope::{
@@ -277,51 +276,71 @@ fn get_running_sessions_cache() -> &'static RwLock<Vec<RunningGameSnapshot>> {
     RUNNING_SESSIONS_CACHE.get_or_init(|| RwLock::new(Vec::new()))
 }
 
+async fn run_sessions_monitor_loop<SyncFut, SyncFn, ReleaseFut, ReleaseFn>(
+    wake: &tokio::sync::Notify,
+    mut sync: SyncFn,
+    mut release_idle: ReleaseFn,
+) where
+    SyncFn: FnMut() -> SyncFut,
+    SyncFut: std::future::Future<Output = Result<(Vec<RunningGameSession>, u64), LaunchError>>,
+    ReleaseFn: FnMut() -> ReleaseFut,
+    ReleaseFut: std::future::Future<Output = ()>,
+{
+    let mut consecutive_errors: u32 = 0;
+    let mut ticks: u32 = 0;
+    let mut had_sessions = true;
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if ticks.is_multiple_of(15) {
+            release_idle().await;
+        }
+        ticks = ticks.wrapping_add(1);
+        let active = match sync().await {
+            Ok((sessions, seq)) => {
+                let is_empty = sessions.is_empty();
+                publish_sessions_seq(&sessions, seq);
+                consecutive_errors = 0;
+                !is_empty
+            }
+            Err(e) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                warn!("Session monitor sync failed (attempt {consecutive_errors}): {e}");
+                if consecutive_errors == 3 {
+                    publish_sessions(&[]);
+                }
+                true
+            }
+        };
+        if !active && consecutive_errors == 0 {
+            if had_sessions {
+                release_idle().await;
+                had_sessions = false;
+            }
+            ticks = 0;
+            notified.await;
+            continue;
+        }
+        had_sessions = true;
+        let base_delay = 2;
+        let max_backoff = 30;
+        let delay = (base_delay * (1u64 << consecutive_errors.min(4))).min(max_backoff);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
+            _ = notified => {}
+        }
+    }
+}
+
 pub fn start_running_sessions_monitor() {
     tokio::spawn(async move {
-        let mut consecutive_errors: u32 = 0;
-        let mut ticks: u32 = 0;
-        let mut had_sessions = true;
-        loop {
-            let wake = monitor_wake().notified();
-            if ticks.is_multiple_of(15) {
-                crate::sandbox::release_idle_namespaces().await;
-            }
-            ticks = ticks.wrapping_add(1);
-            let active = match synchronize_running_sessions_seq().await {
-                Ok((sessions, seq)) => {
-                    let is_empty = sessions.is_empty();
-                    publish_sessions_seq(&sessions, seq);
-                    consecutive_errors = 0;
-                    !is_empty
-                }
-                Err(e) => {
-                    consecutive_errors = consecutive_errors.saturating_add(1);
-                    warn!("Session monitor sync failed (attempt {consecutive_errors}): {e}");
-                    if consecutive_errors == 3 {
-                        publish_sessions(&[]);
-                    }
-                    true
-                }
-            };
-            if !active && consecutive_errors == 0 {
-                if had_sessions {
-                    crate::sandbox::release_idle_namespaces().await;
-                    had_sessions = false;
-                }
-                ticks = 0;
-                wake.await;
-                continue;
-            }
-            had_sessions = true;
-            let base_delay = 2;
-            let max_backoff = 30;
-            let delay = (base_delay * (1u64 << consecutive_errors.min(4))).min(max_backoff);
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
-                _ = wake => {}
-            }
-        }
+        run_sessions_monitor_loop(
+            monitor_wake(),
+            synchronize_running_sessions_seq,
+            crate::sandbox::release_idle_namespaces,
+        )
+        .await;
     });
 }
 

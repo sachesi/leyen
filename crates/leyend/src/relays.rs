@@ -168,6 +168,8 @@ pub(crate) fn spawn_runtime_status_watcher(connection: Connection) {
         let mut last: Option<RuntimeReadiness> = None;
         loop {
             let notified = leyen_core::runtime::umu::runtime_status_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let now = current_runtime_readiness().await;
             let changed = match last {
                 Some(prev) => {
@@ -200,6 +202,39 @@ pub(crate) fn spawn_runtime_status_watcher(connection: Connection) {
     });
 }
 
+pub(crate) async fn run_idle_exit_loop(
+    timeout: Duration,
+    notify: &tokio::sync::Notify,
+    shutdown: &tokio::sync::Notify,
+    mut is_busy: impl FnMut() -> bool,
+    mut idle_elapsed: impl FnMut() -> Duration,
+) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if is_busy() {
+            notified.await;
+            continue;
+        }
+        let idle = idle_elapsed();
+        let Some(remaining) = timeout.checked_sub(idle) else {
+            info!("leyend: idle for {}s, exiting", idle.as_secs());
+            shutdown.notify_one();
+            return;
+        };
+        if remaining.is_zero() {
+            info!("leyend: idle for {}s, exiting", idle.as_secs());
+            shutdown.notify_one();
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => {}
+            _ = notified => {}
+        }
+    }
+}
+
 /// Requests shutdown when no game runs, no work is in flight and no request
 /// has arrived for `IDLE_EXIT_SECONDS`. Parks on `idle_notify()` while busy and
 /// sleeps directly to the deadline when idle so there are zero periodic wakeups.
@@ -208,34 +243,22 @@ pub(crate) fn spawn_idle_exit(
     shutdown: Arc<tokio::sync::Notify>,
 ) {
     spawn_supervised("idle-exit", async move {
-        let timeout = Duration::from_secs(IDLE_EXIT_SECONDS);
-        loop {
-            let notified = idle_notify().notified();
-            if leyen_core::launch::is_any_game_running()
-                || leyen_core::prefix_tool::any_running()
-                || ACTIVE_WORK.load(Ordering::SeqCst) > 0
-            {
-                notified.await;
-                continue;
-            }
-            let idle = last_activity
-                .lock()
-                .map(|t| t.elapsed())
-                .unwrap_or_default();
-            let Some(remaining) = timeout.checked_sub(idle) else {
-                info!("leyend: idle for {}s, exiting", idle.as_secs());
-                shutdown.notify_one();
-                return;
-            };
-            if remaining.is_zero() {
-                info!("leyend: idle for {}s, exiting", idle.as_secs());
-                shutdown.notify_one();
-                return;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(remaining) => {}
-                _ = notified => {}
-            }
-        }
+        run_idle_exit_loop(
+            Duration::from_secs(IDLE_EXIT_SECONDS),
+            idle_notify(),
+            &shutdown,
+            || {
+                leyen_core::launch::is_any_game_running()
+                    || leyen_core::prefix_tool::any_running()
+                    || ACTIVE_WORK.load(Ordering::SeqCst) > 0
+            },
+            || {
+                last_activity
+                    .lock()
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default()
+            },
+        )
+        .await;
     });
 }

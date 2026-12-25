@@ -1,13 +1,11 @@
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use leyen_model::paths::get_config_dir;
+use leyen_model::paths::{FlockGuard, get_config_dir};
 use log::{info, warn};
 
 use crate::config::{add_game_playtime, record_game_launch_result};
@@ -67,58 +65,6 @@ fn running_registry_path() -> PathBuf {
 
 fn running_registry_lock_path() -> PathBuf {
     get_config_dir().join(".running.lock")
-}
-
-/// RAII guard that acquires `LOCK_EX | LOCK_NB` with retry + timeout.
-/// Releases the lock on Drop — panic-safe.
-pub(super) struct FlockGuard {
-    file: File,
-}
-
-impl FlockGuard {
-    pub(super) fn lock(path: &Path, timeout: Duration) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("create_dir_all '{}': {}", path.display(), e),
-                )
-            })?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
-
-        let start = std::time::Instant::now();
-        let mut backoff = Duration::from_millis(5);
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { file }),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(err)) => return Err(err),
-            }
-            if start.elapsed() >= timeout {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "Timed out waiting for lock on '{}' after {:?}",
-                        path.display(),
-                        timeout
-                    ),
-                ));
-            }
-            sleep(backoff);
-            backoff = (backoff * 2).min(Duration::from_millis(50));
-        }
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
 }
 
 pub(super) fn with_running_registry<R>(

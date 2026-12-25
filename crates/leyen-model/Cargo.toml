@@ -16,7 +16,6 @@ directories.workspace = true
 uuid.workspace = true
 fastrand.workspace = true
 meridian-i18n.workspace = true
-libc.workspace = true
 log.workspace = true
 
 [dev-dependencies]

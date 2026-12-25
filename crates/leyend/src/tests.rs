@@ -84,3 +84,68 @@ async fn map_snapshots_uses_cached_ids_and_skips_io_when_empty() {
     assert_eq!(mapped[0].leyen_id, "ly-9999");
     assert_eq!(mapped[0].pid, 42);
 }
+
+#[tokio::test]
+async fn idle_exit_parks_while_busy_and_fires_once_at_deadline() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let busy = Arc::new(AtomicBool::new(true));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+
+    let handle = {
+        let notify = notify.clone();
+        let shutdown = shutdown.clone();
+        let busy = busy.clone();
+        let checks = checks.clone();
+        let last_activity = last_activity.clone();
+        tokio::spawn(async move {
+            relays::run_idle_exit_loop(
+                Duration::from_millis(80),
+                &notify,
+                &shutdown,
+                || {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    busy.load(Ordering::SeqCst)
+                },
+                || {
+                    last_activity
+                        .lock()
+                        .map(|t| t.elapsed())
+                        .unwrap_or_default()
+                },
+            )
+            .await;
+        })
+    };
+
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        1,
+        "idle-exit must park while busy with zero periodic wakeups"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), shutdown.notified())
+            .await
+            .is_err()
+    );
+
+    if let Ok(mut ts) = last_activity.lock() {
+        *ts = Instant::now();
+    }
+    busy.store(false, Ordering::SeqCst);
+    notify.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(1), shutdown.notified())
+        .await
+        .expect("idle-exit must fire shutdown once idle timeout elapses");
+    let _ = handle.await;
+    assert!(
+        checks.load(Ordering::SeqCst) <= 3,
+        "expected no periodic polling before deadline, got {} checks",
+        checks.load(Ordering::SeqCst)
+    );
+}

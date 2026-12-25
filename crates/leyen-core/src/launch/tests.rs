@@ -1,11 +1,11 @@
-use std::io;
 use std::time::Duration;
 
 use super::{
-    FlockGuard, LaunchClaim, MAX_OUTPUT_LINE, PidUniverse, PrefixOccupant, ProcInfo, Process,
-    ProcessKind, RunningGameSession, active_from_exit_code, cgroup_within, claim_session_finalize,
+    LaunchClaim, MAX_OUTPUT_LINE, PidUniverse, PrefixOccupant, ProcInfo, Process, ProcessKind,
+    RunningGameSession, active_from_exit_code, cgroup_within, claim_session_finalize,
     current_epoch_seconds, for_each_output_line, in_scope, mark_session_finalized, occupant,
-    process_kind, session_finalize_done, session_game_pids, session_is_live, signal_pid_in_cgroups,
+    process_kind, run_sessions_monitor_loop, session_finalize_done, session_game_pids,
+    session_is_live, signal_pid_in_cgroups,
 };
 
 #[test]
@@ -287,15 +287,49 @@ fn session_finalize_claim_is_exclusive_and_gates_removal() {
     );
 }
 
-#[test]
-fn flock_guard_blocks_second_holder_until_dropped() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let lock_path = dir.path().join(".running.lock");
-    let first = FlockGuard::lock(&lock_path, Duration::from_millis(100)).expect("first lock");
-    let err = FlockGuard::lock(&lock_path, Duration::from_millis(30))
-        .err()
-        .expect("second lock must time out while first is held");
-    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-    drop(first);
-    FlockGuard::lock(&lock_path, Duration::from_millis(100)).expect("lock must succeed after drop");
+#[tokio::test]
+async fn sessions_monitor_parks_with_zero_idle_wakeups() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let release_calls = Arc::new(AtomicUsize::new(0));
+
+    let handle = {
+        let wake = wake.clone();
+        let sync_calls = sync_calls.clone();
+        let release_calls = release_calls.clone();
+        tokio::spawn(async move {
+            run_sessions_monitor_loop(
+                &wake,
+                || {
+                    sync_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok((Vec::new(), 0)) }
+                },
+                || {
+                    release_calls.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                },
+            )
+            .await;
+        })
+    };
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(release_calls.load(Ordering::SeqCst), 2);
+
+    // Remaining idle must not trigger any periodic polling wakeups.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(release_calls.load(Ordering::SeqCst), 2);
+
+    // Explicitly waking the monitor triggers an immediate sync.
+    wake.notify_one();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(release_calls.load(Ordering::SeqCst), 3);
+
+    handle.abort();
 }

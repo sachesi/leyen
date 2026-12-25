@@ -198,7 +198,8 @@ async fn launch_game_managed(
     // No sandbox, no launch.
     if let Err(reason) = tokio::task::spawn_blocking(crate::sandbox::is_available)
         .await
-        .unwrap_or_else(|e| Err(join_err(e)))
+        .map_err(join_err)
+        .and_then(|r| r.map_err(|e| e.to_string()))
     {
         error!(target: &format!("game:{}", game.id), "{}", reason);
         return Err(LaunchError::Other(reason));
@@ -207,7 +208,9 @@ async fn launch_game_managed(
     // Settings load re-scans the Proton install dir — keep it off the async
     // worker (crate::config::load_settings wraps it in spawn_blocking).
     let settings = crate::config::load_settings().await;
-    let library = load_library().await.map_err(LaunchError::Other)?;
+    let library = load_library()
+        .await
+        .map_err(|e| LaunchError::Other(e.to_string()))?;
     let parent_group = find_game_and_group(&library, &game.id).and_then(|(_, group)| group);
     let prefix_path = resolve_launch_prefix(game, parent_group, &settings.default_prefix_path);
     let launch_game_id = effective_game_id(game);
@@ -417,14 +420,15 @@ async fn launch_game_managed(
         let own = crate::sandbox::check_folder(&game_folder)?;
         let (mut shares, refused) = crate::sandbox::shares_from(&folders);
         shares.insert(0, own);
-        Ok::<_, String>((shares, refused))
+        Ok::<_, crate::sandbox::SandboxError>((shares, refused))
     })
     .await
-    .unwrap_or_else(|e| Err(join_err(e)))
-    .map_err(LaunchError::Other)?;
+    .map_err(|e| LaunchError::Other(join_err(e)))?
+    .map_err(|e| LaunchError::Other(e.to_string()))?;
     for reason in refused {
-        warn!(target: &format!("game:{}", game.id), "{}", reason);
-        notices.push(reason);
+        let text = reason.to_string();
+        warn!(target: &format!("game:{}", game.id), "{}", text);
+        notices.push(text);
     }
 
     let sandbox = SandboxRequest {
@@ -540,7 +544,7 @@ async fn finish_launch(
     }
     let confined = crate::sandbox::confine_in_scope(&unconfined, &scope_unit, &sandbox)
         .await
-        .map_err(LaunchError::Other)?;
+        .map_err(|e| LaunchError::Other(e.to_string()))?;
     let crate::sandbox::Confined {
         command: scoped,
         lease,

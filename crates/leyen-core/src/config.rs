@@ -12,21 +12,28 @@ use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use leyen_model::library::{find_game_mut, flatten_games};
+use leyen_model::library::{LibraryError, find_game_mut, flatten_games};
 use leyen_model::models::{GAMES_CONFIG_VERSION, GamesConfig, LibraryItem};
 use leyen_model::paths::{FlockGuard, get_config_path};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error(transparent)]
+    Library(#[from] LibraryError),
+    #[error("Task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
 
 /// Refuses a games config written by a newer, not-yet-understood schema
 /// version rather than silently accepting it (and later overwriting it with a
 /// stripped-down current-version copy).
-fn check_games_config_version(version: u32, path: &Path) -> Result<(), String> {
+fn check_games_config_version(version: u32, path: &Path) -> Result<(), LibraryError> {
     if version > GAMES_CONFIG_VERSION {
-        return Err(format!(
-            "'{}' was written by a newer version of leyen (file version {}, this build supports {})",
-            path.display(),
-            version,
-            GAMES_CONFIG_VERSION
-        ));
+        return Err(LibraryError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            found: version,
+            supported: GAMES_CONFIG_VERSION,
+        });
     }
     Ok(())
 }
@@ -122,13 +129,11 @@ fn update_library_cache(items: &[LibraryItem]) {
     }
 }
 
-pub async fn load_library() -> Result<Vec<LibraryItem>, String> {
+pub async fn load_library() -> Result<Vec<LibraryItem>, ConfigError> {
     if let Some(items) = library_cache().read().ok().and_then(|guard| guard.clone()) {
         return Ok(items);
     }
-    let items = tokio::task::spawn_blocking(leyen_model::library::read_library_from_disk)
-        .await
-        .unwrap_or_else(|e| Err(format!("Task failed: {}", e)))?;
+    let items = tokio::task::spawn_blocking(leyen_model::library::read_library_from_disk).await??;
     update_library_cache(&items);
     Ok(items)
 }

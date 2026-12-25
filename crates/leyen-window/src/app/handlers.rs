@@ -9,6 +9,7 @@ use meridian_toolkit::subscription;
 use crate::daemon::{self, off_loop};
 use crate::dependencies::{Dep, Dependencies};
 use crate::desktop::{create_game_desktop_entry, remove_game_desktop_entry};
+use crate::error::WindowError;
 use crate::form::{Field, FolderEdit, choose, edit_folders};
 use crate::game_form::GameSave;
 use crate::group_form::GroupSave;
@@ -62,7 +63,7 @@ impl App for Leyen {
                             logs.request(Pull::Full, &self.sender);
                         }
                     }
-                    Err(err) => self.toast(err),
+                    Err(err) => self.toast(err.to_string()),
                 }
                 if std::mem::take(&mut self.refresh_pending) {
                     self.refresh();
@@ -113,11 +114,14 @@ impl App for Leyen {
                     self.toast(message);
                 }
             }
-            Message::StopProgram(unit) => {
-                self.spawn(
-                    async move { Message::Told(daemon::stop_prefix_program(&unit).await.err()) },
+            Message::StopProgram(unit) => self.spawn(async move {
+                Message::Told(
+                    daemon::stop_prefix_program(&unit)
+                        .await
+                        .err()
+                        .map(|err| err.to_string()),
                 )
-            }
+            }),
             Message::OpenGroup(id) => {
                 if self.open_group().as_ref() != Some(&id) {
                     self.screens.push(Screen::Group(id));
@@ -163,7 +167,7 @@ impl App for Leyen {
                 } else if let Some(Screen::GroupForm(form)) = self.screens.last_mut() {
                     form.saving = false;
                 }
-                self.toast(reason);
+                self.toast(reason.to_string());
             }
             Message::Edit(edit) => match self.screens.last_mut() {
                 Some(Screen::Game(form)) => form.update(edit),
@@ -198,7 +202,7 @@ impl App for Leyen {
                 }
             }
             Message::Chosen(_, Ok(None)) => {}
-            Message::Chosen(_, Err(reason)) => self.toast(reason),
+            Message::Chosen(_, Err(reason)) => self.toast(reason.to_string()),
             Message::Save => match self.screens.last_mut() {
                 Some(Screen::Game(form)) if !form.saving => {
                     if form.mark_save_attempted() {
@@ -238,12 +242,12 @@ impl App for Leyen {
                             create_game_desktop_entry(game, group)
                                 .await
                                 .map(|_| tr!("added-to-menu"))
-                                .map_err(|err| tr!("failed-create-menu-entry", error = &err))
+                                .map_err(|err| WindowError::MenuEntryCreateFailed(err.to_string()))
                         } else {
                             remove_game_desktop_entry(game.leyen_id.clone())
                                 .await
                                 .map(|_| tr!("removed-from-menu"))
-                                .map_err(|err| tr!("failed-remove-menu-entry", error = &err))
+                                .map_err(|err| WindowError::MenuEntryRemoveFailed(err.to_string()))
                         };
                         Message::MenuEntrySet(on, result)
                     });
@@ -256,7 +260,8 @@ impl App for Leyen {
                     form.menu_entry = Some(on);
                 }
                 match result {
-                    Ok(message) | Err(message) => self.toast(message),
+                    Ok(message) => self.toast(message),
+                    Err(err) => self.toast(err.to_string()),
                 }
             }
             Message::Delete(id) => self.ask_delete(id),
@@ -276,7 +281,7 @@ impl App for Leyen {
                 self.toast(message);
             }
             Message::Deleted(Err(reason)) => {
-                self.toast(reason);
+                self.toast(reason.to_string());
                 self.refresh();
             }
             Message::Refused(asked) => self.asked = Some(asked),
@@ -308,7 +313,7 @@ impl App for Leyen {
                         }
                     }
                 },
-                Some(Err(reason)) => self.toast(reason),
+                Some(Err(reason)) => self.toast(reason.to_string()),
                 None => {}
             },
             Message::Told(message) => {
@@ -334,7 +339,7 @@ impl App for Leyen {
                     prefs.dependencies = Some(deps);
                 }
             }
-            Message::PreferencesSubpageOpened(Err(reason)) => self.toast(reason),
+            Message::PreferencesSubpageOpened(Err(reason)) => self.toast(reason.to_string()),
             Message::ClosePreferencesSubpage => {
                 if let Some(prefs) = &mut self.preferences {
                     prefs.dependencies = None;

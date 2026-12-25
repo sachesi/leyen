@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command as AsyncCommand;
 
+use super::DepError;
 use super::engine::{configure_umu_command_async, run_umu_command};
 use crate::runtime::umu::get_umu_run_path;
 
@@ -14,7 +15,7 @@ pub async fn check_registry_key_exists(
     proton_path: &str,
     key_path: &str,
     cancel: Arc<AtomicBool>,
-) -> Result<bool, String> {
+) -> Result<bool, DepError> {
     let mut cmd = AsyncCommand::new(get_umu_run_path());
     configure_umu_command_async(&mut cmd, prefix_path, proton_path);
     cmd.env("GAMEID", "leyen-dep-verify");

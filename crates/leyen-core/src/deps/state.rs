@@ -14,6 +14,8 @@ use leyen_model::deps::{
 };
 use leyen_model::paths::FlockGuard;
 
+use super::DepError;
+
 fn prefix_deps_lock_path(prefix_path: &str) -> PathBuf {
     get_prefix_deps_dir(prefix_path).join(".state.lock")
 }
@@ -21,27 +23,21 @@ fn prefix_deps_lock_path(prefix_path: &str) -> PathBuf {
 pub fn save_prefix_dep_state(
     prefix_path: &str,
     state: &PrefixDependencyState,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     let path = get_prefix_deps_state_path(prefix_path);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Failed to create dependency state directory: {err}"))?;
+        fs::create_dir_all(parent).map_err(DepError::StateDirCreate)?;
     }
     let state = &PrefixDependencyState {
         version: DEP_STATE_VERSION,
         ..state.clone()
     };
-    let content = toml::to_string_pretty(state)
-        .map_err(|err| format!("Failed to serialize dependency state: {err}"))?;
+    let content = toml::to_string_pretty(state).map_err(DepError::StateSerialize)?;
 
     // Shared helper: temp file + fsync + rename + parent-dir fsync, so the
     // rename itself is durable against a crash.
-    leyen_model::paths::atomic_write(&path, &content).map_err(|err| {
-        format!(
-            "Failed to write dependency state '{}': {err}",
-            path.display()
-        )
-    })
+    leyen_model::paths::atomic_write(&path, &content)
+        .map_err(|source| DepError::StateWrite { path, source })
 }
 
 pub fn upsert_installed_dep(
@@ -49,9 +45,9 @@ pub fn upsert_installed_dep(
     dep_id: &str,
     dependencies: &[&str],
     delta: &InstalledDependency,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     let _guard = FlockGuard::lock(&prefix_deps_lock_path(prefix_path), Duration::from_secs(5))
-        .map_err(|err| format!("Failed to acquire dependency state lock: {err}"))?;
+        .map_err(DepError::StateLockAcquire)?;
     let mut state = read_prefix_dep_state_checked(prefix_path)?;
     let entry = state.installed.entry(dep_id.to_string()).or_default();
 
@@ -76,9 +72,9 @@ pub fn upsert_installed_dep(
 pub fn remove_installed_dep(
     prefix_path: &str,
     dep_id: &str,
-) -> Result<Option<InstalledDependency>, String> {
+) -> Result<Option<InstalledDependency>, DepError> {
     let _guard = FlockGuard::lock(&prefix_deps_lock_path(prefix_path), Duration::from_secs(5))
-        .map_err(|err| format!("Failed to acquire dependency state lock: {err}"))?;
+        .map_err(DepError::StateLockAcquire)?;
     let mut state = read_prefix_dep_state_checked(prefix_path)?;
     let removed = state.installed.remove(dep_id);
     save_prefix_dep_state(prefix_path, &state)?;

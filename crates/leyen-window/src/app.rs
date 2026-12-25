@@ -17,6 +17,7 @@ use crate::dependencies::{self, Dep, Dependencies, Work};
 use crate::desktop::{
     desktop_entry_exists, remove_game_desktop_entries, remove_game_desktop_entry,
 };
+use crate::error::WindowError;
 use crate::form::{Edit, Field, FolderEdit};
 use crate::game_form::GameForm;
 use crate::group_form::GroupForm;
@@ -59,7 +60,7 @@ pub enum Asked {
 pub enum Message {
     Show,
     CloseRequested,
-    Loaded(Result<Shelf, String>, Vec<RunningGameSnapshot>),
+    Loaded(Result<Shelf, WindowError>, Vec<RunningGameSnapshot>),
     Daemon(DaemonEvent),
     Runtime(Option<RuntimeReadiness>),
     Search(String),
@@ -80,18 +81,18 @@ pub enum Message {
     AddGroup,
     EditGame(String),
     EditGroup(String),
-    Opened(Result<Box<Screen>, String>),
+    Opened(Result<Box<Screen>, WindowError>),
     Edit(Edit),
     Folder(FolderEdit),
     Browse(Field),
-    Chosen(Field, Result<Option<String>, String>),
+    Chosen(Field, Result<Option<String>, WindowError>),
     Save,
-    Saved(Result<String, String>),
+    Saved(Result<String, WindowError>),
     MenuEntry(bool),
-    MenuEntrySet(bool, Result<String, String>),
+    MenuEntrySet(bool, Result<String, WindowError>),
     Delete(String),
     DeleteConfirmed(String),
-    Deleted(Result<String, String>),
+    Deleted(Result<String, WindowError>),
     Refused(Asked),
     Dismissed,
     Tool(Tool),
@@ -99,7 +100,7 @@ pub enum Message {
     Dep(Dep),
     ShowPreferences,
     PreferencesOpened(Box<Preferences>),
-    PreferencesSubpageOpened(Result<Box<Dependencies>, String>),
+    PreferencesSubpageOpened(Result<Box<Dependencies>, WindowError>),
     ClosePreferencesSubpage,
     Preferred(Preferred),
     ClosePreferences,
@@ -272,8 +273,8 @@ impl Leyen {
             let shelf = match items {
                 Ok(items) => off_loop(move || shelved(items))
                     .await
-                    .ok_or_else(|| tr!("internal-background-task-failed")),
-                Err(err) => Err(err),
+                    .ok_or(WindowError::BackgroundTaskFailed),
+                Err(err) => Err(err.into()),
             };
             Message::Loaded(shelf, running)
         });
@@ -344,7 +345,7 @@ impl Leyen {
 
     /// Where the tools act: the preferences' default prefix while they show,
     /// else the prefix of the form on top.
-    fn tool_target(&self) -> Option<Result<ToolTarget, String>> {
+    fn tool_target(&self) -> Option<Result<ToolTarget, WindowError>> {
         if let Some(prefs) = &self.preferences {
             return Some(Ok(prefs.tool_target()));
         }
@@ -425,7 +426,7 @@ impl Leyen {
                 }
                 false
             }
-            DaemonEvent::LogsAppended(_) => {
+            DaemonEvent::LogsAppended => {
                 if let Some(logs) = &mut self.logs {
                     logs.request(Pull::Incremental, &self.sender);
                 }
@@ -481,12 +482,12 @@ impl Leyen {
                 match daemon::stop_game(&game.leyen_id).await {
                     Ok(true) => tr!("stopping-game", title = &game.title),
                     Ok(false) => tr!("game-no-longer-running"),
-                    Err(reason) => reason,
+                    Err(reason) => reason.to_string(),
                 }
             } else {
                 match daemon::launch_game(&game.leyen_id).await {
                     Ok(()) => tr!("launching-game", title = &game.title),
-                    Err(reason) => reason,
+                    Err(reason) => reason.to_string(),
                 }
             };
             Message::Played(game.leyen_id, Some(message))
@@ -503,7 +504,7 @@ impl Leyen {
             let message = match daemon::stop_game(&leyen_id).await {
                 Ok(true) => None,
                 Ok(false) => Some(tr!("game-no-longer-running")),
-                Err(reason) => Some(reason),
+                Err(reason) => Some(reason.to_string()),
             };
             Message::Played(leyen_id, message)
         });
@@ -548,7 +549,7 @@ impl Leyen {
                         let leyen_id = generate_unique_leyen_id(&library);
                         GameForm::adding(settings, group, available_groups, leyen_id, mangohud)
                     }
-                    Err(err) => return Message::Opened(Err(err)),
+                    Err(err) => return Message::Opened(Err(err.into())),
                 },
             };
             Message::Opened(Ok(Box::new(Screen::Game(Box::new(form)))))
@@ -671,7 +672,7 @@ fn shelved(items: Vec<LibraryItem>) -> Shelf {
 
 /// Takes the game or group out of the library, then its icons and menu entries.
 /// Returns what to tell, or why it failed.
-async fn delete_item(item_id: String) -> Result<String, String> {
+async fn delete_item(item_id: String) -> Result<String, WindowError> {
     let mut items = daemon::load_library().await?;
     let game = leyen_model::library::remove_game(&mut items, &item_id);
     let group = match game {
@@ -679,7 +680,7 @@ async fn delete_item(item_id: String) -> Result<String, String> {
         None => leyen_model::library::remove_group(&mut items, &item_id),
     };
     if game.is_none() && group.is_none() {
-        return Err(tr!("game-not-found"));
+        return Err(WindowError::GameNotFound);
     }
     daemon::save_library(items).await?;
 
@@ -691,7 +692,7 @@ async fn delete_item(item_id: String) -> Result<String, String> {
             let id = game.id.clone();
             let _ = off_loop(move || clear_game_icon(&id)).await;
             if let Err(err) = remove_game_desktop_entry(game.leyen_id.clone()).await {
-                notice = Some(tr!("failed-remove-menu-entry", error = &err));
+                notice = Some(tr!("failed-remove-menu-entry", error = err.to_string()));
             }
             game.title
         }
@@ -707,11 +708,11 @@ async fn delete_item(item_id: String) -> Result<String, String> {
             .await;
             let leyen_ids = group.games.iter().map(|g| g.leyen_id.clone()).collect();
             if let Err(err) = remove_game_desktop_entries(leyen_ids).await {
-                notice = Some(tr!("failed-remove-a-menu-entry", error = &err));
+                notice = Some(tr!("failed-remove-a-menu-entry", error = err.to_string()));
             }
             group.title
         }
-        (None, None) => return Err(tr!("game-not-found")),
+        (None, None) => return Err(WindowError::GameNotFound),
     };
     Ok(match notice {
         Some(notice) => tr!("item-removed-notice", name = &title, notice = &notice),

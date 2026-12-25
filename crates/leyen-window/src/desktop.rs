@@ -5,10 +5,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::daemon::off_loop;
+use crate::error::DesktopError;
 use leyen_model::icons::game_icon_file;
 use leyen_model::library::{effective_game_id, is_leyen_id};
 use leyen_model::models::{Game, GameGroup};
-use leyen_model::tr;
 
 pub fn desktop_entry_exists(leyen_id: &str) -> bool {
     !desktop_entry_paths_for_leyen_id(leyen_id).is_empty()
@@ -17,19 +17,19 @@ pub fn desktop_entry_exists(leyen_id: &str) -> bool {
 pub async fn create_game_desktop_entry(
     game: Game,
     group: Option<GameGroup>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, DesktopError> {
     off_loop(move || {
         let existing = desktop_entry_paths_for_leyen_id(&game.leyen_id);
         write_game_desktop_entry(&game, group.as_ref(), &existing)
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(DesktopError::BackgroundTaskFailed))
 }
 
 pub async fn update_game_desktop_entry_if_present(
     game: Game,
     group: Option<GameGroup>,
-) -> Result<bool, String> {
+) -> Result<bool, DesktopError> {
     off_loop(move || {
         let existing = desktop_entry_paths_for_leyen_id(&game.leyen_id);
         if existing.is_empty() {
@@ -38,12 +38,14 @@ pub async fn update_game_desktop_entry_if_present(
         write_game_desktop_entry(&game, group.as_ref(), &existing).map(|_| true)
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(DesktopError::BackgroundTaskFailed))
 }
 
 /// Rewrites the menu entries of the group's games that have one, reading the
 /// applications folder once for all of them.
-pub async fn update_group_desktop_entries_if_present(group: GameGroup) -> Result<usize, String> {
+pub async fn update_group_desktop_entries_if_present(
+    group: GameGroup,
+) -> Result<usize, DesktopError> {
     off_loop(move || {
         let mut owned = owned_desktop_entries();
         let mut updated = 0usize;
@@ -56,7 +58,7 @@ pub async fn update_group_desktop_entries_if_present(group: GameGroup) -> Result
         Ok(updated)
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(DesktopError::BackgroundTaskFailed))
 }
 
 /// Writes the game's menu entry and removes any other file that was its entry.
@@ -64,11 +66,11 @@ fn write_game_desktop_entry(
     game: &Game,
     group: Option<&GameGroup>,
     existing: &[PathBuf],
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, DesktopError> {
     // The id goes into the Exec line as it is; one edited by hand in the library
     // could otherwise add lines of its own to the entry.
     if !is_leyen_id(&game.leyen_id) {
-        return Err(format!("unexpected game ID {:?}", game.leyen_id));
+        return Err(DesktopError::UnexpectedGameId(game.leyen_id.clone()));
     }
     let path = desired_desktop_entry_path(game, group);
     ensure_applications_dir()?;
@@ -78,32 +80,41 @@ fn write_game_desktop_entry(
         if *old != path
             && fs::read_to_string(old).is_ok_and(|c| content_owns_leyen_id(&c, &game.leyen_id))
         {
-            fs::remove_file(old).map_err(|err| format!("{}: {err}", old.display()))?;
+            fs::remove_file(old).map_err(|err| DesktopError::Io {
+                path: old.clone(),
+                error: err.to_string(),
+            })?;
         }
     }
     let icon = desktop_icon(game);
     leyen_model::paths::atomic_write(&path, &render_game_desktop_entry(game, group, &icon))
-        .map_err(|err| format!("{}: {err}", path.display()))?;
+        .map_err(|err| DesktopError::Io {
+            path: path.clone(),
+            error: err.to_string(),
+        })?;
     Ok(path)
 }
 
-pub async fn remove_game_desktop_entry(leyen_id: String) -> Result<bool, String> {
+pub async fn remove_game_desktop_entry(leyen_id: String) -> Result<bool, DesktopError> {
     off_loop(move || {
         let paths = desktop_entry_paths_for_leyen_id(&leyen_id);
         let had_desktop_file = !paths.is_empty();
 
         for path in paths {
-            fs::remove_file(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            fs::remove_file(&path).map_err(|err| DesktopError::Io {
+                path,
+                error: err.to_string(),
+            })?;
         }
         Ok(had_desktop_file)
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(DesktopError::BackgroundTaskFailed))
 }
 
 /// Removes the menu entries of all these games, reading the applications folder
 /// once. Keeps going past a file that cannot be removed and reports the last one.
-pub async fn remove_game_desktop_entries(leyen_ids: Vec<String>) -> Result<(), String> {
+pub async fn remove_game_desktop_entries(leyen_ids: Vec<String>) -> Result<(), DesktopError> {
     off_loop(move || {
         let mut owned = owned_desktop_entries();
         let mut result = Ok(());
@@ -113,13 +124,16 @@ pub async fn remove_game_desktop_entries(leyen_ids: Vec<String>) -> Result<(), S
             .flatten()
         {
             if let Err(err) = fs::remove_file(&path) {
-                result = Err(format!("{}: {err}", path.display()));
+                result = Err(DesktopError::Io {
+                    path,
+                    error: err.to_string(),
+                });
             }
         }
         result
     })
     .await
-    .unwrap_or_else(|| Err(tr!("internal-background-task-failed")))
+    .unwrap_or(Err(DesktopError::BackgroundTaskFailed))
 }
 
 fn render_game_desktop_entry(game: &Game, group: Option<&GameGroup>, icon: &str) -> String {
@@ -204,9 +218,12 @@ fn desktop_entry_file_name(game: &Game, group: Option<&GameGroup>) -> String {
     )
 }
 
-fn ensure_applications_dir() -> Result<PathBuf, String> {
+fn ensure_applications_dir() -> Result<PathBuf, DesktopError> {
     let path = applications_dir_path();
-    fs::create_dir_all(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    fs::create_dir_all(&path).map_err(|err| DesktopError::Io {
+        path: path.clone(),
+        error: err.to_string(),
+    })?;
     Ok(path)
 }
 

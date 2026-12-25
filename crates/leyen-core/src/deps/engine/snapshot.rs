@@ -9,10 +9,11 @@ use leyen_model::deps::{InstalledDependency, PrefixDependencyState};
 use log::info;
 use tokio::process::Command as AsyncCommand;
 
+use crate::deps::DepError;
 use crate::deps::recipes::get_dep_steps;
 use crate::runtime::umu::get_umu_run_path;
 
-use super::runner::{configure_umu_command_async, join_err, run_umu_command};
+use super::runner::{configure_umu_command_async, run_umu_command};
 use super::steps::{DepStepAction, StepChanges};
 
 #[derive(Default)]
@@ -81,12 +82,12 @@ fn winetricks_verbs(prefix_path: &str) -> BTreeSet<String> {
 
 /// Drops `verb` from `$WINEPREFIX/winetricks.log`. umu consults that file
 /// before running winetricks and refuses a verb it lists.
-pub(super) fn forget_winetricks_verb(prefix_path: &str, verb: &str) -> Result<(), String> {
+pub(super) fn forget_winetricks_verb(prefix_path: &str, verb: &str) -> Result<(), DepError> {
     let path = Path::new(prefix_path).join("winetricks.log");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("Failed to read winetricks.log: {err}")),
+        Err(err) => return Err(DepError::WinetricksLogRead(err)),
     };
     let kept: Vec<&str> = text.lines().filter(|line| line.trim() != verb).collect();
     if kept.len() == text.lines().count() {
@@ -96,8 +97,7 @@ pub(super) fn forget_winetricks_verb(prefix_path: &str, verb: &str) -> Result<()
     if !out.is_empty() {
         out.push('\n');
     }
-    leyen_model::paths::atomic_write(&path, &out)
-        .map_err(|err| format!("Failed to update winetricks.log: {err}"))
+    leyen_model::paths::atomic_write(&path, &out).map_err(DepError::WinetricksLogWrite)
 }
 
 /// Whether `$WINEPREFIX/winetricks.log` lists `verb`.
@@ -106,7 +106,7 @@ pub(super) fn winetricks_logged(prefix_path: &str, verb: &str) -> bool {
         .is_ok_and(|text| text.lines().any(|line| line.trim() == verb))
 }
 
-pub(super) fn snapshot_prefix(prefix_path: &str) -> Result<PrefixSnapshot, String> {
+pub(super) fn snapshot_prefix(prefix_path: &str) -> Result<PrefixSnapshot, DepError> {
     let root = Path::new(prefix_path);
     if !root.exists() {
         info!(
@@ -159,18 +159,14 @@ fn collect_snapshot(
     root: &Path,
     current: &Path,
     snapshot: &mut PrefixSnapshot,
-) -> Result<(), String> {
-    let entries = fs::read_dir(current).map_err(|err| {
-        format!(
-            "Failed to read prefix directory '{}': {}",
-            current.display(),
-            err
-        )
+) -> Result<(), DepError> {
+    let entries = fs::read_dir(current).map_err(|source| DepError::PrefixDirRead {
+        path: current.to_path_buf(),
+        source,
     })?;
 
     for entry in entries {
-        let entry =
-            entry.map_err(|err| format!("Failed to read prefix directory entry: {}", err))?;
+        let entry = entry.map_err(DepError::PrefixDirEntry)?;
         let path = entry.path();
 
         // Skip dosdevices to avoid redundant scanning and infinite loops (symlink cycles)
@@ -197,12 +193,8 @@ fn collect_snapshot(
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(format!(
-                    "Failed to read metadata for '{}': {}",
-                    path.display(),
-                    err
-                ));
+            Err(source) => {
+                return Err(DepError::PrefixMetadata { path, source });
             }
         };
 
@@ -435,7 +427,7 @@ pub(super) async fn remove_dll_overrides(
     cache_dir: &str,
     dlls: &[String],
     cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     write_dll_overrides(prefix_path, proton_path, cache_dir, dlls, None, cancel).await
 }
 
@@ -448,13 +440,13 @@ pub(super) async fn write_dll_overrides(
     dlls: &[String],
     value: Option<&str>,
     cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     if dlls.is_empty() {
         return Ok(());
     }
     tokio::fs::create_dir_all(cache_dir)
         .await
-        .map_err(|err| format!("Failed to create dependency cache directory: {err}"))?;
+        .map_err(DepError::CacheDirCreate)?;
 
     let reg_lines = dlls
         .iter()
@@ -480,7 +472,7 @@ pub(super) async fn write_dll_overrides(
     ));
     tokio::fs::write(&reg_path, reg_content)
         .await
-        .map_err(|err| format!("Failed to write DLL override file: {err}"))?;
+        .map_err(DepError::DllOverrideWrite)?;
 
     let mut cmd = AsyncCommand::new(get_umu_run_path());
     configure_umu_command_async(&mut cmd, prefix_path, proton_path);
@@ -490,12 +482,15 @@ pub(super) async fn write_dll_overrides(
     let what = if value.is_some() { "apply" } else { "remove" };
     let result = run_umu_command(cmd, "regedit /S".to_string(), cancel).await;
     let _ = tokio::fs::remove_file(&reg_path).await;
-    let output = result.map_err(|e| format!("Failed to {what} DLL overrides: {e}"))?;
+    let output = result.map_err(|e| DepError::DllOverrideApply {
+        action: what,
+        detail: e.to_string(),
+    })?;
     if !output.status.success() {
-        return Err(format!(
-            "Failed to {what} DLL overrides: regedit exited with status {}",
-            output.status
-        ));
+        return Err(DepError::DllOverrideApply {
+            action: what,
+            detail: format!("regedit exited with status {}", output.status),
+        });
     }
     Ok(())
 }
@@ -510,11 +505,11 @@ pub(super) async fn run_uninstallers(
     proton_path: &str,
     entries: &[String],
     cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     let registered = |prefix: String| async move {
         tokio::task::spawn_blocking(move || uninstall_entries(&prefix))
             .await
-            .map_err(join_err)
+            .map_err(DepError::Task)
     };
     for quiet in [true, false] {
         let present = registered(prefix_path.to_string()).await?;
@@ -555,7 +550,7 @@ pub(super) async fn run_uninstallers(
     if left.is_empty() {
         Ok(())
     } else {
-        Err(format!("Could not uninstall {}", left.join(", ")))
+        Err(DepError::UninstallerFailed(left.join(", ")))
     }
 }
 
@@ -667,7 +662,7 @@ pub(super) async fn unregister_dlls(
     proton_path: &str,
     dlls: &[String],
     cancel: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), DepError> {
     for dll in dlls {
         let mut cmd = AsyncCommand::new(get_umu_run_path());
         configure_umu_command_async(&mut cmd, prefix_path, proton_path);
@@ -675,19 +670,22 @@ pub(super) async fn unregister_dlls(
 
         let output = run_umu_command(cmd, format!("regsvr32 /u {}", dll), cancel.clone())
             .await
-            .map_err(|e| format!("Failed to unregister '{}': {}", dll, e))?;
+            .map_err(|e| DepError::UnregisterDllFailed {
+                dll: dll.clone(),
+                detail: e.to_string(),
+            })?;
         if !output.status.success() {
-            return Err(format!(
-                "Failed to unregister '{}': regsvr32 exited with status {}",
-                dll, output.status
-            ));
+            return Err(DepError::UnregisterDllFailed {
+                dll: dll.clone(),
+                detail: format!("regsvr32 exited with status {}", output.status),
+            });
         }
     }
 
     Ok(())
 }
 
-pub(super) fn remove_created_files(prefix_path: &str, files: &[String]) -> Result<(), String> {
+pub(super) fn remove_created_files(prefix_path: &str, files: &[String]) -> Result<(), DepError> {
     let prefix_root = Path::new(prefix_path);
     let mut files = files.to_vec();
     files.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
@@ -701,21 +699,14 @@ pub(super) fn remove_created_files(prefix_path: &str, files: &[String]) -> Resul
             .all(|c| matches!(c, std::path::Component::Normal(_)))
             || passes_through_link(prefix_root, relative)
         {
-            return Err(format!(
-                "Refusing to remove tracked file '{}': path escapes the prefix",
-                relative
-            ));
+            return Err(DepError::PathEscapesPrefix(relative.clone()));
         }
         let path = prefix_root.join(relative);
         match fs::remove_file(&path) {
             Ok(()) => prune_empty_parent_dirs(prefix_root, &path),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(format!(
-                    "Failed to remove tracked file '{}': {}",
-                    path.display(),
-                    err
-                ));
+            Err(source) => {
+                return Err(DepError::RemoveTrackedFile { path, source });
             }
         }
     }

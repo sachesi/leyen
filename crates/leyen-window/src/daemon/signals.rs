@@ -42,8 +42,8 @@ pub(super) fn spawn_signal_forwarders(
                 return;
             };
             while let Some(sig) = stream.next().await {
-                if let Ok(args) = sig.args() {
-                    let _ = tx.send(DaemonEvent::LogsAppended(args.total_offset)).await;
+                if sig.args().is_ok() {
+                    let _ = tx.send(DaemonEvent::LogsAppended).await;
                 }
             }
         });
@@ -63,10 +63,6 @@ pub(super) fn spawn_signal_forwarders(
                     let _ = tx
                         .send(DaemonEvent::DepProgress {
                             job_id: a.job_id.to_string(),
-                            prefix: a.prefix.to_string(),
-                            dep_id: a.dep_id.to_string(),
-                            phase: a.phase.to_string(),
-                            fraction: a.fraction,
                             msg: a.msg.to_string(),
                         })
                         .await;

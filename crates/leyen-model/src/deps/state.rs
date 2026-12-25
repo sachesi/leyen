@@ -92,6 +92,31 @@ pub fn get_prefix_deps_state_path(prefix_path: &str) -> PathBuf {
     get_prefix_deps_dir(prefix_path).join("state.toml")
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum DepStateError {
+    #[error("Failed to read dependency state '{}': {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Failed to parse dependency state '{}': {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error(
+        "Dependency state '{}' was written by a newer version of leyen (file version {found}, this build supports {supported})",
+        path.display()
+    )]
+    UnsupportedVersion {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
+}
+
 /// Reads dependency state, distinguishing "absent" (defaults) from "present but
 /// corrupt" (error). Mutating callers must use this — silently defaulting on a
 /// parse error would erase all tracked dependencies on the next write. Install
@@ -99,33 +124,31 @@ pub fn get_prefix_deps_state_path(prefix_path: &str) -> PathBuf {
 /// later mutation, so the same corrupt-state-as-empty trap applies (e.g. an
 /// uninstall would silently no-op on a dependency that's actually still
 /// tracked).
-pub fn read_prefix_dep_state_checked(prefix_path: &str) -> Result<PrefixDependencyState, String> {
+pub fn read_prefix_dep_state_checked(
+    prefix_path: &str,
+) -> Result<PrefixDependencyState, DepStateError> {
     let path = get_prefix_deps_state_path(prefix_path);
     match fs::read_to_string(&path) {
         Ok(content) => {
-            let state = toml::from_str::<PrefixDependencyState>(&content).map_err(|err| {
-                format!(
-                    "Failed to parse dependency state '{}': {err}",
-                    path.display()
-                )
+            let state = toml::from_str::<PrefixDependencyState>(&content).map_err(|source| {
+                DepStateError::Parse {
+                    path: path.clone(),
+                    source,
+                }
             })?;
             if state.version > DEP_STATE_VERSION {
-                return Err(format!(
-                    "Dependency state '{}' was written by a newer version of leyen (file version {}, this build supports {})",
-                    path.display(),
-                    state.version,
-                    DEP_STATE_VERSION
-                ));
+                return Err(DepStateError::UnsupportedVersion {
+                    path,
+                    found: state.version,
+                    supported: DEP_STATE_VERSION,
+                });
             }
             Ok(state)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Ok(PrefixDependencyState::default())
         }
-        Err(err) => Err(format!(
-            "Failed to read dependency state '{}': {err}",
-            path.display()
-        )),
+        Err(source) => Err(DepStateError::Read { path, source }),
     }
 }
 

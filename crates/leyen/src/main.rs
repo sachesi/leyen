@@ -92,7 +92,7 @@ fn dbus_error_message(err: &zbus::Error) -> String {
 }
 
 fn load_library() -> Result<Vec<LibraryItem>> {
-    read_library_from_disk().map_err(anyhow::Error::msg)
+    Ok(read_library_from_disk()?)
 }
 
 async fn running_games_index() -> HashMap<String, RunningGameSnapshot> {

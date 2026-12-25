@@ -3,9 +3,8 @@ use std::path::{Component, Path, PathBuf};
 
 use leyen_model::models::SandboxFolder;
 use leyen_model::paths::{get_config_dir, get_data_dir};
-use leyen_model::tr;
 
-use super::{HostLayout, SandboxRequest, Share};
+use super::{HostLayout, SandboxError, SandboxRequest, Share};
 
 /// Folders that are never shared, whatever the settings say, resolved like the
 /// folder they are compared with: `/home` is a symlink on some systems. It is on
@@ -37,20 +36,17 @@ fn leyen_folders() -> [PathBuf; 2] {
 
 /// Refuses a folder that is, or holds, one of [`forbidden_folders`]. The path is
 /// resolved first, so a symlink cannot stand in for a folder refused by name.
-pub fn check_folder(folder: &SandboxFolder) -> Result<Share, String> {
+pub fn check_folder(folder: &SandboxFolder) -> Result<Share, SandboxError> {
     let path = Path::new(folder.path.trim());
     if !path.is_absolute() {
-        return Err(tr!("sandbox-path-not-absolute", path = &folder.path));
+        return Err(SandboxError::PathNotAbsolute(folder.path.clone()));
     }
-    let resolved = fs::canonicalize(path).map_err(|e| {
-        tr!(
-            "sandbox-folder-cannot-use",
-            path = &folder.path,
-            error = e.to_string()
-        )
+    let resolved = fs::canonicalize(path).map_err(|e| SandboxError::FolderCannotUse {
+        path: folder.path.clone(),
+        error: e.to_string(),
     })?;
     if !resolved.is_dir() {
-        return Err(tr!("sandbox-path-not-folder", path = &folder.path));
+        return Err(SandboxError::PathNotFolder(folder.path.clone()));
     }
     let inside_leyen = leyen_folders()
         .iter()
@@ -58,14 +54,13 @@ pub fn check_folder(folder: &SandboxFolder) -> Result<Share, String> {
         .any(|path| resolved.starts_with(path));
     for forbidden in forbidden_folders() {
         if forbidden == resolved || inside_leyen {
-            return Err(tr!("sandbox-folder-protected", path = &folder.path));
+            return Err(SandboxError::FolderProtected(folder.path.clone()));
         }
         if forbidden.starts_with(&resolved) {
-            return Err(tr!(
-                "sandbox-folder-holds-protected",
-                path = &folder.path,
-                protected = forbidden.display().to_string()
-            ));
+            return Err(SandboxError::FolderHoldsProtected {
+                path: folder.path.clone(),
+                protected: forbidden.display().to_string(),
+            });
         }
     }
     Ok(Share {
@@ -76,7 +71,7 @@ pub fn check_folder(folder: &SandboxFolder) -> Result<Share, String> {
 
 /// Turns the folders of a launch into shares, and returns what had to be refused
 /// so the caller can say so rather than silently drop it.
-pub fn shares_from(folders: &[SandboxFolder]) -> (Vec<Share>, Vec<String>) {
+pub fn shares_from(folders: &[SandboxFolder]) -> (Vec<Share>, Vec<SandboxError>) {
     let mut shares = Vec::new();
     let mut refused = Vec::new();
     for folder in folders {
@@ -91,22 +86,22 @@ pub fn shares_from(folders: &[SandboxFolder]) -> (Vec<Share>, Vec<String>) {
 /// Validates a prefix path before creating any directories on disk: rejects
 /// empty, relative, `..`, existing symlink/non-directory paths, and targets
 /// resolving into or containing protected system/Leyen folders.
-pub fn validate_prefix_path(raw: &str) -> Result<PathBuf, String> {
+pub fn validate_prefix_path(raw: &str) -> Result<PathBuf, SandboxError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(tr!("prefix-path-required"));
+        return Err(SandboxError::PrefixPathRequired);
     }
     let path = Path::new(trimmed);
     if !path.is_absolute() {
-        return Err(tr!("sandbox-path-not-absolute", path = raw));
+        return Err(SandboxError::PathNotAbsolute(raw.to_string()));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(tr!("sandbox-folder-protected", path = raw));
+        return Err(SandboxError::FolderProtected(raw.to_string()));
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
-        return Err(tr!("sandbox-path-not-folder", path = raw));
+        return Err(SandboxError::PathNotFolder(raw.to_string()));
     }
 
     let mut ancestor = path;
@@ -121,12 +116,9 @@ pub fn validate_prefix_path(raw: &str) -> Result<PathBuf, String> {
         };
         ancestor = parent;
     }
-    let mut resolved = fs::canonicalize(ancestor).map_err(|e| {
-        tr!(
-            "sandbox-folder-cannot-use",
-            path = raw,
-            error = e.to_string()
-        )
+    let mut resolved = fs::canonicalize(ancestor).map_err(|e| SandboxError::FolderCannotUse {
+        path: raw.to_string(),
+        error: e.to_string(),
     })?;
     for segment in tail.into_iter().rev() {
         resolved.push(segment);
@@ -144,18 +136,17 @@ pub fn validate_prefix_path(raw: &str) -> Result<PathBuf, String> {
         .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.clone()))
         .any(|folder| resolved.starts_with(folder));
     if inside_system || inside_leyen {
-        return Err(tr!("sandbox-folder-protected", path = raw));
+        return Err(SandboxError::FolderProtected(raw.to_string()));
     }
     for forbidden in forbidden_folders() {
         if forbidden == resolved {
-            return Err(tr!("sandbox-folder-protected", path = raw));
+            return Err(SandboxError::FolderProtected(raw.to_string()));
         }
         if forbidden.starts_with(&resolved) {
-            return Err(tr!(
-                "sandbox-folder-holds-protected",
-                path = raw,
-                protected = forbidden.display().to_string()
-            ));
+            return Err(SandboxError::FolderHoldsProtected {
+                path: raw.to_string(),
+                protected: forbidden.display().to_string(),
+            });
         }
     }
     Ok(path.to_path_buf())
@@ -168,14 +159,11 @@ pub fn validate_prefix_path(raw: &str) -> Result<PathBuf, String> {
 pub(super) fn prepare_directories(
     request: &SandboxRequest,
     host: &HostLayout,
-) -> Result<(), String> {
+) -> Result<(), SandboxError> {
     let prefix = validate_prefix_path(&request.prefix_path)?;
-    let failed = |directory: &Path, e: std::io::Error| {
-        tr!(
-            "sandbox-dir-prepare-failed",
-            path = directory.display().to_string(),
-            error = e.to_string()
-        )
+    let failed = |directory: &Path, e: std::io::Error| SandboxError::DirPrepareFailed {
+        path: directory.to_path_buf(),
+        error: e.to_string(),
     };
     fs::create_dir_all(&prefix).map_err(|e| failed(&prefix, e))?;
     // Bound read-write like the game's own folder, so held to the same rule.

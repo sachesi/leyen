@@ -18,37 +18,55 @@ use crate::paths::get_config_path;
 const LEYEN_ID_PREFIX: &str = "ly-";
 const LEYEN_ID_DIGITS: usize = 4;
 
+#[derive(Debug, thiserror::Error)]
+pub enum LibraryError {
+    #[error("Failed to read games config: {0}")]
+    Read(#[source] io::Error),
+    #[error("Failed to parse games config: {0}")]
+    Parse(#[source] toml::de::Error),
+    #[error(
+        "'{}' was written by a newer version of leyen (file version {found}, this build supports {supported})",
+        path.display()
+    )]
+    UnsupportedVersion {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
+    #[error("Failed to serialize games config: {0}")]
+    Serialize(#[source] toml::ser::Error),
+}
+
 /// Reads and parses `games.toml`. Returns an empty library if the file is
-/// absent; an error string if it exists but cannot be read or parsed (callers
+/// absent; an error if it exists but cannot be read or parsed (callers
 /// must never treat that as "empty" — overwriting would erase the library).
-pub fn read_library_from_disk() -> Result<Vec<LibraryItem>, String> {
+pub fn read_library_from_disk() -> Result<Vec<LibraryItem>, LibraryError> {
     let path = get_config_path();
     match fs::read_to_string(&path) {
         Ok(data) => toml::from_str::<GamesConfig>(&data)
-            .map_err(|e| format!("Failed to parse games config: {e}"))
+            .map_err(LibraryError::Parse)
             .and_then(|config| {
                 if config.version > GAMES_CONFIG_VERSION {
-                    return Err(format!(
-                        "'{}' was written by a newer version of leyen (file version {}, this build supports {})",
-                        path.display(),
-                        config.version,
-                        GAMES_CONFIG_VERSION
-                    ));
+                    return Err(LibraryError::UnsupportedVersion {
+                        path,
+                        found: config.version,
+                        supported: GAMES_CONFIG_VERSION,
+                    });
                 }
                 Ok(config.items)
             }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("Failed to read games config: {e}")),
+        Err(e) => Err(LibraryError::Read(e)),
     }
 }
 
 /// Serializes a library to TOML (the on-disk `games.toml` representation).
-pub fn serialize_library(items: &[LibraryItem]) -> Result<String, String> {
+pub fn serialize_library(items: &[LibraryItem]) -> Result<String, LibraryError> {
     toml::to_string_pretty(&GamesConfig {
         version: GAMES_CONFIG_VERSION,
         items: items.to_vec(),
     })
-    .map_err(|e| format!("Failed to serialize games config: {e}"))
+    .map_err(LibraryError::Serialize)
 }
 
 pub fn flatten_games(items: &[LibraryItem]) -> Vec<Game> {

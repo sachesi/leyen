@@ -12,6 +12,7 @@ use meridian_toolkit::prelude::*;
 use crate::app::Message;
 use crate::daemon;
 use crate::desktop::update_group_desktop_entries_if_present;
+use crate::error::WindowError;
 use crate::form::{
     Edit, Field, IconBackup, NETWORK_CHOICES, PrefixSuggestion, ProtonChoices, apply_group_icon,
     browse, folders_row, network_row,
@@ -187,9 +188,9 @@ impl GroupForm {
         self.protons.value(self.proton)
     }
 
-    pub fn tool_target(&self) -> Result<ToolTarget, String> {
+    pub fn tool_target(&self) -> Result<ToolTarget, WindowError> {
         if self.prefix.trim().is_empty() {
-            return Err(tr!("custom-group-prefix-required"));
+            return Err(WindowError::CustomGroupPrefixRequired);
         }
         let chosen = self.chosen_proton();
         let proton = if chosen == "Default" {
@@ -359,12 +360,12 @@ impl GroupSave {
 
     /// Writes the group into the library. Returns the message for the window, or
     /// the reason it failed.
-    pub async fn write(self) -> Result<String, String> {
+    pub async fn write(self) -> Result<String, WindowError> {
         let form = self.form;
         let title = form.title.trim().to_string();
         let proton = form.chosen_proton();
         if !crate::form::proton_exists(proton.clone()).await {
-            return Err(tr!("proton-path-missing"));
+            return Err(WindowError::ProtonPathMissing);
         }
         let mut items = daemon::load_library().await?;
         let original = form.original.clone();
@@ -398,7 +399,7 @@ impl GroupSave {
         if original.is_some() {
             if !replace_group(&mut items, &group_id, title, defaults) {
                 icon_backup.restore().await;
-                return Err(tr!("group-not-found"));
+                return Err(WindowError::GroupNotFound);
             }
         } else {
             items.push(LibraryItem::Group(GameGroup {
@@ -412,7 +413,7 @@ impl GroupSave {
         let updated = find_group(&items, &group_id).cloned();
         if let Err(reason) = daemon::save_library(items).await {
             icon_backup.restore().await;
-            return Err(reason);
+            return Err(reason.into());
         }
         if original.is_none() {
             return Ok(tr!("group-added"));
@@ -423,7 +424,7 @@ impl GroupSave {
             Some(group) => update_group_desktop_entries_if_present(group)
                 .await
                 .err()
-                .map(|err| tr!("failed-update-menu-entries", error = &err)),
+                .map(|err| tr!("failed-update-menu-entries", error = err.to_string())),
             None => None,
         };
         Ok(match notice {

@@ -1,6 +1,5 @@
 use leyen_model::icons::managed_icons_dir_path;
 pub use leyen_model::icons::{game_icon_file, game_icon_path, group_icon_file, group_icon_path};
-use leyen_model::tr;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,6 +7,8 @@ use std::path::{Path, PathBuf};
 use image::imageops::FilterType;
 use pelite::PeFile;
 use pelite::resources::FindError;
+
+use crate::error::IconError;
 
 const MANAGED_ICON_SIZE: u32 = 256;
 const ICO_HEADER_LEN: usize = 6;
@@ -28,10 +29,10 @@ const RT_GROUP_ICON: u32 = 14;
 const MAX_GROUP_ICON_ENTRIES: usize = 256;
 const MAX_ICON_DECODE_DIMENSION: u32 = 4096;
 
-pub fn extract_game_icon(game_id: &str, exe_path: &str) -> Result<(), String> {
+pub fn extract_game_icon(game_id: &str, exe_path: &str) -> Result<(), IconError> {
     let exe_path = Path::new(exe_path.trim());
     if exe_path.as_os_str().is_empty() {
-        return Err("Executable path is required for icon extraction".to_string());
+        return Err(IconError::ExecutableRequired);
     }
 
     let target = game_icon_path(game_id);
@@ -39,13 +40,13 @@ pub fn extract_game_icon(game_id: &str, exe_path: &str) -> Result<(), String> {
     extract_best_icon_to_png(exe_path, &target, MANAGED_ICON_SIZE)
 }
 
-pub fn save_custom_game_icon(game_id: &str, source: &str) -> Result<(), String> {
+pub fn save_custom_game_icon(game_id: &str, source: &str) -> Result<(), IconError> {
     let target = game_icon_path(game_id);
     ensure_icons_dir()?;
     save_custom_icon(Path::new(source.trim()), &target)
 }
 
-pub fn save_custom_group_icon(group_id: &str, source: &str) -> Result<(), String> {
+pub fn save_custom_group_icon(group_id: &str, source: &str) -> Result<(), IconError> {
     let target = group_icon_path(group_id);
     ensure_icons_dir()?;
     save_custom_icon(Path::new(source.trim()), &target)
@@ -69,57 +70,51 @@ fn icon_decode_limits() -> image::Limits {
     limits
 }
 
-fn save_custom_icon(source: &Path, target: &Path) -> Result<(), String> {
+fn save_custom_icon(source: &Path, target: &Path) -> Result<(), IconError> {
     if source.as_os_str().is_empty() {
-        return Err(tr!("custom-icon-required"));
+        return Err(IconError::CustomIconRequired);
     }
 
-    let unreadable = |err: &dyn std::fmt::Display| {
-        tr!(
-            "icon-read-failed",
-            path = source.display().to_string(),
-            error = err.to_string()
-        )
+    let unreadable = |err: &dyn std::fmt::Display| IconError::ReadFailed {
+        path: source.to_path_buf(),
+        error: err.to_string(),
     };
     let mut reader = image::ImageReader::open(source).map_err(|err| unreadable(&err))?;
     reader.limits(icon_decode_limits());
     let image = reader.decode().map_err(|err| unreadable(&err))?;
     let normalized = fit_square(&image, MANAGED_ICON_SIZE, FilterType::CatmullRom);
 
-    save_png_atomically(&normalized.into(), target).map_err(|err| {
-        tr!(
-            "icon-save-failed",
-            error = format!("{}: {err}", target.display())
-        )
+    save_png_atomically(&normalized.into(), target).map_err(|err| IconError::SaveFailed {
+        path: target.to_path_buf(),
+        error: err.to_string(),
     })
 }
 
-fn ensure_icons_dir() -> Result<PathBuf, String> {
+fn ensure_icons_dir() -> Result<PathBuf, IconError> {
     let path = managed_icons_dir_path();
-    fs::create_dir_all(&path).map_err(|err| {
-        tr!(
-            "icon-save-failed",
-            error = format!("{}: {err}", path.display())
-        )
+    fs::create_dir_all(&path).map_err(|err| IconError::SaveFailed {
+        path: path.clone(),
+        error: err.to_string(),
     })?;
     Ok(path)
 }
 
-fn extract_best_icon_to_png(exe_path: &Path, out: &Path, size: u32) -> Result<(), String> {
-    let mut file = fs::File::open(exe_path)
-        .map_err(|err| format!("Failed to open '{}': {}", exe_path.display(), err))?;
+fn extract_best_icon_to_png(exe_path: &Path, out: &Path, size: u32) -> Result<(), IconError> {
+    let mut file = fs::File::open(exe_path).map_err(|err| IconError::OpenFailed {
+        path: exe_path.to_path_buf(),
+        error: err.to_string(),
+    })?;
 
-    let metadata = file.metadata().map_err(|err| {
-        format!(
-            "Failed to get metadata for '{}': {}",
-            exe_path.display(),
-            err
-        )
+    let metadata = file.metadata().map_err(|err| IconError::MetadataFailed {
+        path: exe_path.to_path_buf(),
+        error: err.to_string(),
     })?;
 
     let bytes = if metadata.len() < 64 * 1024 * 1024 {
-        fs::read(exe_path)
-            .map_err(|err| format!("Failed to read '{}': {}", exe_path.display(), err))?
+        fs::read(exe_path).map_err(|err| IconError::ReadExeFailed {
+            path: exe_path.to_path_buf(),
+            error: err.to_string(),
+        })?
     } else {
         log::warn!(
             "File '{}' is larger than 64MB and will be truncated to 64MB for icon extraction",
@@ -130,7 +125,10 @@ fn extract_best_icon_to_png(exe_path: &Path, out: &Path, size: u32) -> Result<()
         let mut buffer = vec![0u8; 64 * 1024 * 1024];
         let n = file
             .read(&mut buffer)
-            .map_err(|err| format!("Failed to read header of '{}': {}", exe_path.display(), err))?;
+            .map_err(|err| IconError::ReadExeFailed {
+                path: exe_path.to_path_buf(),
+                error: err.to_string(),
+            })?;
         buffer.truncate(n);
         buffer
     };
@@ -138,13 +136,16 @@ fn extract_best_icon_to_png(exe_path: &Path, out: &Path, size: u32) -> Result<()
     let decoded = find_best_group_icon(&bytes, size)
         .or_else(|| find_best_png_icon(&bytes, size))
         .or_else(|| find_ico_blob(&bytes).and_then(decode_icon_blob))
-        .ok_or_else(|| format!("No icon resource found in '{}'", exe_path.display()))?;
+        .ok_or_else(|| IconError::NoIconResource(exe_path.to_path_buf()))?;
 
     save_png_atomically(
         &fit_square(&decoded, size, FilterType::CatmullRom).into(),
         out,
     )
-    .map_err(|err| format!("Failed to save icon '{}': {}", out.display(), err))
+    .map_err(|err| IconError::SaveFailed {
+        path: out.to_path_buf(),
+        error: err.to_string(),
+    })
 }
 
 /// `image` scaled to fit a square of `size` pixels and centered on a transparent one, so
@@ -160,15 +161,19 @@ pub fn fit_square(image: &image::DynamicImage, size: u32, filter: FilterType) ->
 
 /// Encodes to PNG in memory and writes via temp file + rename, so a crash or
 /// full disk mid-write never leaves a truncated icon in place of the live one.
-fn save_png_atomically(image: &image::DynamicImage, out: &std::path::Path) -> Result<(), String> {
+fn save_png_atomically(
+    image: &image::DynamicImage,
+    out: &std::path::Path,
+) -> Result<(), IconError> {
     let mut bytes = Vec::new();
     image
         .write_to(
             &mut std::io::Cursor::new(&mut bytes),
             image::ImageFormat::Png,
         )
-        .map_err(|err| err.to_string())?;
-    leyen_model::paths::atomic_write_bytes(out, &bytes).map_err(|err| err.to_string())
+        .map_err(|err| IconError::EncodeFailed(err.to_string()))?;
+    leyen_model::paths::atomic_write_bytes(out, &bytes)
+        .map_err(|err| IconError::WriteFailed(err.to_string()))
 }
 
 fn decode_icon_blob(bytes: &[u8]) -> Option<image::DynamicImage> {

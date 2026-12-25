@@ -437,7 +437,7 @@ fn page_shortcuts_do_not_trigger_behind_modal_overlays() {
 fn background_daemon_signals_do_not_trigger_idle_redraws() {
     let driver = window(Vec::new());
     let mut app = Leyen::idle(driver.sender());
-    assert!(!app.update_changed(Message::Daemon(DaemonEvent::LogsAppended(42))));
+    assert!(!app.update_changed(Message::Daemon(DaemonEvent::LogsAppended)));
     assert!(!app.update_changed(Message::Daemon(DaemonEvent::PrefixProgramsChanged(vec![]))));
     assert!(
         app.update_changed(Message::Daemon(DaemonEvent::RuntimeStatus {

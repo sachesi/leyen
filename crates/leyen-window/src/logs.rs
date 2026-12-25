@@ -235,23 +235,50 @@ impl Logs {
         added
     }
 
-    pub fn body(&self) -> Body<Message> {
-        let labels: Vec<String> = self
-            .choices
-            .iter()
-            .map(|(_, label)| label.clone())
-            .collect();
+    pub fn view(&self) -> LogsView {
+        LogsView {
+            labels: self
+                .choices
+                .iter()
+                .map(|(_, label)| label.clone())
+                .collect(),
+            selected: self.selected,
+            lines: Rc::clone(&self.lines),
+            follow: self.follow,
+            generation: self.generation,
+        }
+    }
+}
+
+pub struct LogsView {
+    labels: Vec<String>,
+    selected: usize,
+    lines: Rc<VecDeque<String>>,
+    follow: bool,
+    generation: u64,
+}
+
+impl LogsView {
+    pub fn body(&self, cx: &Context) -> Body<Message> {
         let filter = card_list([combo_row(
             tr!("section-game"),
-            &labels,
+            &self.labels,
             self.selected,
             |at| Message::Log(Log::Filter(at)),
-        )]);
-        let shown: View<Message> = if self.lines.is_empty() {
-            empty_state("utilities-terminal-symbolic", tr!("no-logs-title"))
-                .description(tr!("no-logs-description"))
-                .expand()
-                .into()
+        )])
+        .margin(Insets {
+            top: 4.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 16.0,
+        });
+        let page = if self.lines.is_empty() {
+            Page::scrolled(
+                empty_state("utilities-terminal-symbolic", tr!("no-logs-title"))
+                    .description(tr!("no-logs-description"))
+                    .margin(Insets::all(16.0)),
+            )
+            .pinned(filter)
         } else {
             let lines = Rc::clone(&self.lines);
             let count = lines.len();
@@ -263,38 +290,26 @@ impl Logs {
                     .align(Align::Start, Align::Start)
                     .margin(Insets {
                         top: 2.0,
-                        right: 12.0,
+                        right: 16.0,
                         bottom: 2.0,
-                        left: 12.0,
+                        left: 16.0,
                     })
-            });
+            })
+            .margin(Insets::y(8.0));
             let list = if self.follow {
                 list.scroll_to(count.saturating_sub(1), self.generation)
             } else {
                 list
             };
+            let toolbar_h = meridian_toolkit::toolbar_height(cx.style().corner_scale);
             let scroller = scroll(Axis::Down, list)
+                .scroll_insets(toolbar_h, cx.bottom_clearance())
+                .pinned_header(filter)
                 .on_scrolled_bounds(|bounds| Message::Log(Log::Scrolled(bounds)))
-                .margin(Insets::y(8.0))
                 .expand();
-            overlay![scroller]
-                .radius(12.0)
-                .clip()
-                .background(Paint::Foreground(0.04))
-                .border(1.0, Paint::Foreground(0.1))
-                .expand()
-                .into()
+            Page::new(scroller).under_toolbar()
         };
-        let content = col![filter, shown]
-            .spacing(12.0)
-            .margin(Insets {
-                top: 4.0,
-                right: 16.0,
-                bottom: 16.0,
-                left: 16.0,
-            })
-            .expand();
-        let page = Page::new(content).title(tr!("logs"));
+        let page = page.title(tr!("logs"));
         let page = if !self.follow && !self.lines.is_empty() {
             page.action(
                 icon_button("go-down-symbolic", tr!("follow-latest"))

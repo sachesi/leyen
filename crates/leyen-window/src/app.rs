@@ -27,8 +27,13 @@ use crate::logs::{Log, Logs, Pull};
 use crate::preferences::{Preferences, Preferred};
 use crate::tools::{Tool, ToolTarget};
 
-/// Fixed logical size of the main window.
-pub const MAIN_WINDOW_SIZE: (u32, u32) = (540, 640);
+/// Default logical size of the main window.
+pub const MAIN_WINDOW_SIZE: (u32, u32) = (529, 640);
+/// Minimum logical size of the main window.
+pub const MAIN_WINDOW_MIN_SIZE: (u32, u32) = (360, 480);
+/// Maximum logical size of the main window; capping both axes below typical
+/// display bounds also disables maximization.
+pub const MAIN_WINDOW_MAX_SIZE: (u32, u32) = (529, 894);
 
 /// A page pushed over the library.
 #[derive(Clone, Debug)]

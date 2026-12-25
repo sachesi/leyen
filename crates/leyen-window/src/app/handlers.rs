@@ -534,9 +534,9 @@ impl App for Leyen {
         // Secondary windows stay resizable so long log lines and prefix paths can expand.
         let mut windows = Vec::new();
         if let Some(logs) = &self.logs {
-            let body = logs.body();
+            let view = logs.view();
             windows.push(
-                ExtraWindow::new("logs", tr!("window-title-logs"), move |_| body)
+                ExtraWindow::new("logs", tr!("window-title-logs"), move |cx| view.body(cx))
                     .size(820, 440)
                     .min_size(360, 294)
                     .window_menu(false),

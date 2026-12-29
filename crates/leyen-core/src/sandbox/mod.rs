@@ -29,9 +29,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use leyen_model::i18n::gettext;
 use leyen_model::models::SandboxFolder;
 use leyen_model::paths::{get_config_dir, get_data_dir};
+use leyen_model::tr;
 use log::info;
 use tokio::process::Command as AsyncCommand;
 
@@ -101,14 +101,8 @@ fn tools() -> Result<&'static Tools, String> {
 }
 
 fn probe_tools() -> Result<Tools, String> {
-    let bwrap = find_program("bwrap").ok_or_else(|| {
-        gettext(
-            "bubblewrap is required to run games in a sandbox. Install the “bubblewrap” package.",
-        )
-    })?;
-    let nsenter = find_program("nsenter").ok_or_else(|| {
-        gettext("nsenter is required to run games in a sandbox. Install the “util-linux” package.")
-    })?;
+    let bwrap = find_program("bwrap").ok_or_else(|| tr!("sandbox-bubblewrap-required"))?;
+    let nsenter = find_program("nsenter").ok_or_else(|| tr!("sandbox-nsenter-required"))?;
 
     // The real thing in miniature: a user namespace, a PID namespace and the
     // filter.
@@ -134,7 +128,7 @@ fn probe_tools() -> Result<Tools, String> {
     filter.place_on_std_fd(&mut probe).map_err(prepare_error)?;
     let output = probe
         .output()
-        .map_err(|e| gettext("Failed to start bubblewrap: {}").replacen("{}", &e.to_string(), 1))?;
+        .map_err(|e| tr!("sandbox-bubblewrap-start-failed", error = e.to_string()))?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let reason = if reason.is_empty() {
@@ -142,7 +136,7 @@ fn probe_tools() -> Result<Tools, String> {
         } else {
             reason
         };
-        return Err(gettext("The sandbox could not be created: {}").replacen("{}", &reason, 1));
+        return Err(tr!("sandbox-create-failed", reason = &reason));
     }
 
     info!("Sandbox ready: {}", bwrap.display());
@@ -150,7 +144,7 @@ fn probe_tools() -> Result<Tools, String> {
 }
 
 fn prepare_error(error: impl std::fmt::Display) -> String {
-    gettext("Failed to prepare the sandbox: {}").replacen("{}", &error.to_string(), 1)
+    tr!("sandbox-prepare-failed", error = error.to_string())
 }
 
 /// Every place a program is looked for, in order: `PATH` and the usual system
@@ -232,15 +226,17 @@ fn leyen_folders() -> [PathBuf; 2] {
 pub fn check_folder(folder: &SandboxFolder) -> Result<Share, String> {
     let path = Path::new(folder.path.trim());
     if !path.is_absolute() {
-        return Err(gettext("“{}” is not an absolute path").replacen("{}", &folder.path, 1));
+        return Err(tr!("sandbox-path-not-absolute", path = &folder.path));
     }
     let resolved = fs::canonicalize(path).map_err(|e| {
-        gettext("The folder “{}” cannot be used: {}")
-            .replacen("{}", &folder.path, 1)
-            .replacen("{}", &e.to_string(), 1)
+        tr!(
+            "sandbox-folder-cannot-use",
+            path = &folder.path,
+            error = e.to_string()
+        )
     })?;
     if !resolved.is_dir() {
-        return Err(gettext("“{}” is not a folder").replacen("{}", &folder.path, 1));
+        return Err(tr!("sandbox-path-not-folder", path = &folder.path));
     }
     let inside_leyen = leyen_folders()
         .iter()
@@ -248,17 +244,14 @@ pub fn check_folder(folder: &SandboxFolder) -> Result<Share, String> {
         .any(|path| resolved.starts_with(path));
     for forbidden in forbidden_folders() {
         if forbidden == resolved || inside_leyen {
-            return Err(gettext(
-                "The folder “{}” cannot be shared with a game: keeping it out is what the sandbox is for.",
-            )
-            .replacen("{}", &folder.path, 1));
+            return Err(tr!("sandbox-folder-protected", path = &folder.path));
         }
         if forbidden.starts_with(&resolved) {
-            return Err(gettext(
-                "The folder “{}” cannot be shared with a game: it holds “{}”, and keeping that out is what the sandbox is for.",
-            )
-            .replacen("{}", &folder.path, 1)
-            .replacen("{}", &forbidden.display().to_string(), 1));
+            return Err(tr!(
+                "sandbox-folder-holds-protected",
+                path = &folder.path,
+                protected = forbidden.display().to_string()
+            ));
         }
     }
     Ok(Share {
@@ -678,7 +671,7 @@ pub async fn confine_in_scope(
     request: &SandboxRequest,
 ) -> Result<Confined, String> {
     if request.prefix_path.trim().is_empty() {
-        return Err(gettext("Prefix path is required"));
+        return Err(tr!("prefix-path-required"));
     }
     let tools = tools()?;
 
@@ -721,9 +714,11 @@ pub async fn confine_in_scope(
 fn prepare_directories(request: &SandboxRequest, host: &HostLayout) -> Result<(), String> {
     let prefix = Path::new(&request.prefix_path);
     let failed = |directory: &Path, e: std::io::Error| {
-        gettext("Failed to prepare the sandbox directory “{}”: {}")
-            .replacen("{}", &directory.display().to_string(), 1)
-            .replacen("{}", &e.to_string(), 1)
+        tr!(
+            "sandbox-dir-prepare-failed",
+            path = directory.display().to_string(),
+            error = e.to_string()
+        )
     };
     if prefix.is_absolute() {
         fs::create_dir_all(prefix).map_err(|e| failed(prefix, e))?;

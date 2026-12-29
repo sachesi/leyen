@@ -64,7 +64,7 @@ async fn main() {
 
 async fn proxy() -> Result<LeyenProxy<'static>> {
     // Without a method timeout a wedged (not just absent) daemon hangs every
-    // subcommand forever. 30s matches the GTK client's action bound — launches
+    // subcommand forever. 30s matches the window client's action bound: launches
     // can do real work inline. Signal streams (`logs -f`) are unaffected.
     // The initial bus handshake has no timeout of its own, so bound it
     // separately — a wedged broker would otherwise hang before any call.

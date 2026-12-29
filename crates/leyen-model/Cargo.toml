@@ -15,9 +15,10 @@ toml.workspace = true
 directories.workspace = true
 uuid.workspace = true
 fastrand.workspace = true
-gettext-rs.workspace = true
+meridian-i18n.workspace = true
 libc.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+fluent-syntax.workspace = true
 tempfile.workspace = true

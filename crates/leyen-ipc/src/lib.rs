@@ -24,9 +24,8 @@ pub enum Error {
     StaleLibraryVersion(String),
 }
 
-/// The daemon's well-known bus name. Distinct from the GUI's GApplication id
-/// (`io.github.sachesi.leyen`), which registers its own session-bus name for
-/// single-instance — they must not collide.
+/// The daemon's well-known bus name. Distinct from the window's application ID
+/// (`io.github.sachesi.leyen`) so their session-bus names do not collide.
 pub const BUS_NAME: &str = "io.github.sachesi.leyen.Daemon";
 pub const OBJECT_PATH: &str = "/io/github/sachesi/leyen";
 pub const INTERFACE: &str = "io.github.sachesi.leyen.Manager";
@@ -56,7 +55,7 @@ pub struct LogEntry {
 /// Runtime (umu/winetricks) readiness. Wire signature `(bb)`. (Named
 /// `RuntimeReadiness` to avoid clashing with the generated `RuntimeStatus`
 /// signal-args type.)
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct RuntimeReadiness {
     pub umu_ready: bool,
     pub winetricks_ready: bool,
@@ -82,8 +81,8 @@ pub struct DepJob {
     pub install: bool,
 }
 
-/// Installed-dependency ids tracked for a prefix. Wire signature `(as)`.
-/// Convenience for non-local clients; the local GTK dialog reads prefix state
+/// Installed-dependency IDs tracked for a prefix. Wire signature `(as)`.
+/// Convenience for non-local clients; the local window reads prefix state
 /// files directly.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct DepStatus {

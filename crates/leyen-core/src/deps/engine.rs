@@ -1,4 +1,4 @@
-use leyen_model::i18n::gettext;
+use leyen_model::tr;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -120,7 +120,7 @@ async fn claim_cache_file(
             return Ok(guard);
         }
         if cancel.load(Ordering::Relaxed) {
-            return Err(gettext("Cancelled."));
+            return Err(tr!("dep-cancelled"));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -130,7 +130,7 @@ fn join_err(e: tokio::task::JoinError) -> String {
     if e.is_panic() {
         format!("blocking task panicked: {e}")
     } else {
-        format!("blocking task cancelled: {e}")
+        format!("blocking task canceled: {e}")
     }
 }
 
@@ -161,9 +161,7 @@ async fn run_umu_command_watched(
         .await
         .unwrap_or(false)
     {
-        return Err(gettext(
-            "A systemd user session is required to install or remove dependencies.",
-        ));
+        return Err(tr!("systemd-required-deps"));
     }
     // An installer is a Windows program from the internet: no sandbox, no run.
     tokio::task::spawn_blocking(is_available)
@@ -186,7 +184,7 @@ async fn run_umu_command_watched(
     scoped.stdout(Stdio::null());
     scoped.stderr(Stdio::piped());
 
-    // Run on the Tokio runtime (not the GTK/glib executor) so the process and
+    // Run on the Tokio runtime (not the UI loop) so the process and
     // timer drivers advance while the main loop stays responsive for Cancel.
     tokio::spawn(async move {
         let output = match scoped.spawn() {
@@ -376,7 +374,7 @@ async fn run_umu_command_inner(
             }
             _ = tokio::time::sleep(Duration::from_millis(200)) => {
                 let error = if cancel.load(Ordering::Relaxed) {
-                    gettext("Cancelled.")
+                    tr!("dep-cancelled")
                 } else if start.elapsed() >= timeout {
                     warn!("[dep] '{}' timed out after {} seconds", label, COMMAND_TIMEOUT_SECS);
                     format!("'{}' timed out after {} seconds", label, COMMAND_TIMEOUT_SECS)
@@ -592,7 +590,7 @@ pub async fn execute_dep_step(
 
             // Check cancel before starting download
             if cancel.load(Ordering::Relaxed) {
-                return Err(gettext("Cancelled."));
+                return Err(tr!("dep-cancelled"));
             }
 
             info!("[dep] Downloading {} from {}", file_name, url);
@@ -660,7 +658,7 @@ pub async fn execute_dep_step(
                                 }
                                 let _ = (&mut wait_fut).await;
                                 let _ = tokio::fs::remove_file(&temp).await;
-                                return Err(gettext("Cancelled."));
+                                return Err(tr!("dep-cancelled"));
                             }
                         }
                     }
@@ -988,7 +986,7 @@ async fn check_proton(proton_path: &str) -> Result<(), String> {
         Ok(())
     } else {
         warn!("[dep] Proton '{proton_path}' has no proton script or toolmanifest.vdf");
-        Err(gettext("Selected Proton version was not found"))
+        Err(tr!("proton-version-not-found"))
     }
 }
 
@@ -1036,9 +1034,7 @@ pub async fn install_dep(
     let cache_dir = get_deps_cache_dir();
 
     let Some(_prefix_guard) = try_lock_prefix_op(&prefix_path).await else {
-        return Err(gettext(
-            "Another dependency operation is already running for this prefix.",
-        ));
+        return Err(tr!("dep-operation-already-running"));
     };
 
     // Preflight: the dependency cache must be writable for downloads.
@@ -1046,15 +1042,7 @@ pub async fn install_dep(
     tokio::task::spawn_blocking(move || fs::create_dir_all(&cache_check))
         .await
         .map_err(join_err)
-        .and_then(|r| {
-            r.map_err(|e| {
-                gettext("Cannot write to the dependency cache directory: {}").replacen(
-                    "{}",
-                    &e.to_string(),
-                    1,
-                )
-            })
-        })?;
+        .and_then(|r| r.map_err(|e| tr!("dep-cache-not-writable", error = e.to_string())))?;
 
     ensure_umu_ready(needs_winetricks, &*on_progress, &cancel).await?;
 
@@ -1068,13 +1056,13 @@ pub async fn install_dep(
     {
         Ok(state) => state,
         Err(err) => {
-            return Err(gettext("Dependency state file is corrupt: {}").replacen("{}", &err, 1));
+            return Err(tr!("dep-state-corrupt", error = &err));
         }
     };
 
     let install_plan = match build_install_plan(&dep_id, &state) {
         Ok(plan) if !plan.is_empty() => plan,
-        Ok(_) => return Ok(Some(gettext("Dependency is already installed."))),
+        Ok(_) => return Ok(Some(tr!("dep-already-installed"))),
         Err(message) => return Err(message),
     };
 
@@ -1109,7 +1097,7 @@ pub async fn install_dep(
             let on_progress = on_progress.clone();
             Arc::new(move |line: &str| {
                 if line.contains("Downloading ") {
-                    on_progress(0, total_steps, gettext("Downloading Proton…"));
+                    on_progress(0, total_steps, tr!("downloading-proton"));
                 }
             })
         };
@@ -1127,10 +1115,9 @@ pub async fn install_dep(
             .await
             .map_err(join_err)?
         {
-            return Err(gettext("Proton could not prepare the prefix: {}").replacen(
-                "{}",
-                &stderr_tail(&output.stderr),
-                1,
+            return Err(tr!(
+                "proton-prepare-prefix-failed",
+                error = stderr_tail(&output.stderr)
             ));
         }
     }
@@ -1206,13 +1193,14 @@ pub async fn install_dep(
             for result in results {
                 match result {
                     Ok(changes) => recorded.merge(changes),
-                    // Siblings aborted by the flag report "Cancelled."; keep
+                    // Siblings aborted by the flag report "Canceled."; keep
                     // the error that actually caused the abort.
                     Err(error) => {
                         error!("[dep:{}] download failed: {}", profile.id, error);
+                        let cancelled = tr!("dep-cancelled");
                         if first_error.is_none()
-                            || (error != gettext("Cancelled.")
-                                && first_error.as_deref() == Some(gettext("Cancelled.").as_str()))
+                            || (error != cancelled
+                                && first_error.as_deref() == Some(cancelled.as_str()))
                         {
                             first_error = Some(error);
                         }
@@ -1221,7 +1209,7 @@ pub async fn install_dep(
             }
             if let Some(error) = first_error {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(gettext("Cancelled."));
+                    return Err(tr!("dep-cancelled"));
                 }
                 return Err(error);
             }
@@ -1252,7 +1240,7 @@ pub async fn install_dep(
         let mut step_error: Option<String> = None;
         for step in &execution_steps {
             if cancel.load(Ordering::Relaxed) {
-                step_error = Some(gettext("Cancelled."));
+                step_error = Some(tr!("dep-cancelled"));
                 break;
             }
             completed_steps += 1;
@@ -1376,10 +1364,9 @@ pub async fn install_dep(
         if prerequisites.is_empty() {
             None
         } else {
-            Some(gettext("Installed prerequisites: {}.").replacen(
-                "{}",
-                &prerequisites.join(", "),
-                1,
+            Some(tr!(
+                "installed-prerequisites",
+                names = prerequisites.join(", ")
             ))
         }
     } else {
@@ -1405,9 +1392,7 @@ pub async fn uninstall_dep(
     let cache_dir = get_deps_cache_dir();
 
     let Some(_prefix_guard) = try_lock_prefix_op(&prefix_path).await else {
-        return Err(gettext(
-            "Another dependency operation is already running for this prefix.",
-        ));
+        return Err(tr!("dep-operation-already-running"));
     };
     let prefix_path_for_state = prefix_path.clone();
     let state = match tokio::task::spawn_blocking(move || {
@@ -1419,19 +1404,21 @@ pub async fn uninstall_dep(
     {
         Ok(state) => state,
         Err(err) => {
-            return Err(gettext("Dependency state file is corrupt: {}").replacen("{}", &err, 1));
+            return Err(tr!("dep-state-corrupt", error = &err));
         }
     };
 
     let installed = match state.installed.get(&dep_id).cloned() {
         Some(installed) => installed,
-        None => return Ok(Some(gettext("Dependency is no longer tracked."))),
+        None => return Ok(Some(tr!("dep-no-longer-tracked"))),
     };
     let dependents = find_installed_dependents(&state, &dep_id);
     if !dependents.is_empty() {
-        return Err(gettext("Cannot remove '{}': still required by {}.")
-            .replacen("{}", &dep_id, 1)
-            .replacen("{}", &dependents.join(", "), 1));
+        return Err(tr!(
+            "dep-cannot-remove-required",
+            name = &dep_id,
+            dependents = dependents.join(", ")
+        ));
     }
 
     let uninstall_entries = if installed.uninstall_entries.is_empty() {
@@ -1471,7 +1458,7 @@ pub async fn uninstall_dep(
     let total_actions = actions.len();
     for (index, (description, action)) in actions.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Err(gettext("Cancelled."));
+            return Err(tr!("dep-cancelled"));
         }
         on_progress(index + 1, total_actions, description.clone());
 
@@ -1559,13 +1546,9 @@ pub async fn uninstall_dep(
         installed.has_removable_changes(),
         installed.touched_existing_files,
     ) {
-        (true, true) => Some(gettext(
-            "Some existing prefix files were changed during installation and were not reverted.",
-        )),
-        (false, true) => Some(gettext(
-            "Removed from tracking. Existing prefix files changed during installation were not reverted.",
-        )),
-        (false, false) => Some(gettext("Removed from tracking.")),
+        (true, true) => Some(tr!("dep-existing-files-not-reverted")),
+        (false, true) => Some(tr!("dep-removed-existing-not-reverted")),
+        (false, false) => Some(tr!("dep-removed-from-tracking")),
         (true, false) => None,
     };
 
@@ -1580,7 +1563,7 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
 ) -> Result<(), String> {
     info!("[dep] Checking umu-launcher availability…");
     if UMU_DOWNLOADING.load(Ordering::Relaxed) {
-        return Err(gettext("umu-launcher is still downloading, please wait…"));
+        return Err(tr!("umu-still-downloading"));
     }
 
     if !tokio::task::spawn_blocking(is_umu_run_available)
@@ -1591,16 +1574,14 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
         })
     {
         info!("[dep] umu-launcher not available");
-        return Err(gettext(
-            "umu-launcher is not installed. Please check your internet connection and restart.",
-        ));
+        return Err(tr!("umu-not-installed"));
     }
     info!("[dep] umu-launcher is available");
 
     if check_winetricks {
         info!("[dep] Checking winetricks availability…");
         if WINETRICKS_DOWNLOADING.load(Ordering::Relaxed) {
-            return Err(gettext("winetricks is still downloading, please wait…"));
+            return Err(tr!("winetricks-still-downloading"));
         }
 
         if !tokio::task::spawn_blocking(is_winetricks_available)
@@ -1611,7 +1592,7 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
             })
         {
             info!("[dep] winetricks not found, triggering download");
-            on_progress(0, 0, gettext("Downloading winetricks…"));
+            on_progress(0, 0, tr!("banner-downloading-winetricks"));
 
             if claim_download(&WINETRICKS_DOWNLOAD_STARTED, &WINETRICKS_DOWNLOADING) {
                 info!("[dep] Starting winetricks download…");
@@ -1626,9 +1607,7 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
                     info!("[dep] winetricks download completed");
                 }
                 WINETRICKS_DOWNLOADING.store(false, Ordering::Relaxed);
-                result.map_err(|_| {
-                    gettext("Failed to download winetricks. Check your internet connection.")
-                })?;
+                result.map_err(|_| tr!("winetricks-download-failed"))?;
             }
 
             // Wait for the download to complete if another caller started it
@@ -1637,7 +1616,7 @@ async fn ensure_umu_ready<F: Fn(usize, usize, String)>(
             }
             while WINETRICKS_DOWNLOADING.load(Ordering::Relaxed) {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(gettext("Cancelled."));
+                    return Err(tr!("dep-cancelled"));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }

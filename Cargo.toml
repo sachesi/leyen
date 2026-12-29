@@ -6,7 +6,7 @@ members = [
     "crates/leyen-ipc",
     "crates/leyend",
     "crates/leyen",
-    "crates/leyen-gtk",
+    "crates/leyen-window",
 ]
 
 [workspace.package]
@@ -25,11 +25,9 @@ leyen-core = { path = "crates/leyen-core" }
 leyen-ipc = { path = "crates/leyen-ipc" }
 
 # GUI
-gtk4 = { version = "0.11", features = ["v4_22"] }
-libadwaita = { version = "0.9", features = ["v1_9"] }
-glib-build-tools = "0.22"
-# The window logs through GLib, whose G_MESSAGES_DEBUG the desktop already honours.
-glib = { version = "0.22", features = ["log"] }
+meridian-toolkit = "0.11.2"
+meridian-loop = "0.11.2"
+meridian-i18n = "0.11.2"
 
 # Serialization / config
 serde = { version = "1.0", features = ["derive"] }
@@ -37,7 +35,7 @@ serde_json = "1.0"
 toml = "1.1"
 
 # D-Bus
-zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = "6.11"
 
 # Runtime / async
 tokio = { version = "1.54", features = ["full"] }
@@ -58,14 +56,14 @@ log = "0.4.29"
 fastrand = "2.4.1"
 sha2 = "0.11"
 hex = "0.4.3"
-chrono = "0.4"
-gettext-rs = { version = "0.8", features = ["gettext-system"] }
+jiff = "1.0"
 
 # Icon extraction (GUI only)
 image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png"] }
 pelite = "0.10"
 
 # Dev
+fluent-syntax = "0.12"
 tempfile = "3.27.0"
 
 [profile.release]

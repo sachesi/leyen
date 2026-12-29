@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 
-use chrono::Local;
-use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use jiff::ZonedDateTime;
 use log::{Level, LevelFilter, Metadata, Record};
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +44,7 @@ static TOTAL_LOG_LINES_PRODUCED: AtomicU64 = AtomicU64::new(0);
 /// Lines dropped because the channel to the writer thread was full. Drained
 /// into a single marker line the next time a send succeeds.
 static DROPPED_LOG_LINES: AtomicU64 = AtomicU64::new(0);
-const MAX_UI_LOGS: usize = 1000; // Reduced to 1000 for better GTK performance
+const MAX_UI_LOGS: usize = 1000;
 /// Capacity of the channel feeding the writer thread. Bounded so a
 /// log-flooding game (piped stdout/stderr) can't grow daemon RSS without
 /// limit; `send_log_line` drops lines rather than blocking the caller once full.
@@ -57,6 +57,12 @@ static LOGS_APPENDED_LISTENER: OnceLock<Box<dyn Fn(u64) + Send + Sync>> = OnceLo
 /// Installs the append listener. No-op if called more than once.
 pub fn set_logs_appended_listener(listener: impl Fn(u64) + Send + Sync + 'static) {
     let _ = LOGS_APPENDED_LISTENER.set(Box::new(listener));
+}
+
+fn now_rfc3339() -> String {
+    ZonedDateTime::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string()
 }
 
 fn log_path() -> PathBuf {
@@ -90,7 +96,7 @@ fn send_log_line(tx: &Sender<LogEntry>, entry: LogEntry) {
     let dropped = DROPPED_LOG_LINES.swap(0, Ordering::Relaxed);
     if dropped > 0 {
         let marker = LogEntry {
-            timestamp: Local::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
             line: format!("[WARN] {dropped} log lines dropped (writer backlogged)"),
             game_id: None,
         };
@@ -151,7 +157,7 @@ impl log::Log for LeyenLogger {
         };
 
         let entry = LogEntry {
-            timestamp: Local::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
             line,
             game_id,
         };
@@ -189,22 +195,7 @@ pub fn init() -> Result<(), log::SetLoggerError> {
         let mut lines_since_check = 0;
         let mut lines_since_sync = 0;
 
-        loop {
-            let entry = match rx.recv_timeout(SYNC_QUIESCENCE) {
-                Ok(entry) => entry,
-                Err(RecvTimeoutError::Timeout) => {
-                    // Queue quiet for a moment: make the tail durable now, so a
-                    // crash right after a burst loses nothing.
-                    if lines_since_sync > 0
-                        && let Some(ref mut f) = file
-                    {
-                        let _ = f.sync_all();
-                        lines_since_sync = 0;
-                    }
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
+        while let Some(entry) = recv_next_entry(&rx, &mut file, &mut lines_since_sync) {
             // Update memory buffer for the log pull API in the background thread
             // so log callers never block.
             if let Some(buf) = UI_LOG_ENTRIES.get()
@@ -268,6 +259,30 @@ pub fn init() -> Result<(), log::SetLoggerError> {
     }
 
     log::set_logger(&LOGGER).map(|()| log::set_max_level(LevelFilter::Trace))
+}
+
+/// Waits for the next log entry, using a quiescence timeout only while unsynced
+/// lines remain so an idle logger thread sleeps without periodic timer wakeups.
+fn recv_next_entry(
+    rx: &Receiver<LogEntry>,
+    file: &mut Option<File>,
+    lines_since_sync: &mut usize,
+) -> Option<LogEntry> {
+    loop {
+        if *lines_since_sync == 0 {
+            return rx.recv().ok();
+        }
+        match rx.recv_timeout(SYNC_QUIESCENCE) {
+            Ok(entry) => return Some(entry),
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(f) = file.as_mut() {
+                    let _ = f.sync_all();
+                }
+                *lines_since_sync = 0;
+            }
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
 }
 
 const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
@@ -352,7 +367,7 @@ pub fn shutdown() {
 
 #[cfg(test)]
 mod tests {
-    use super::{DROPPED_LOG_LINES, LogEntry, batch_skip, send_log_line};
+    use super::{DROPPED_LOG_LINES, LogEntry, batch_skip, recv_next_entry, send_log_line};
     use crossbeam_channel::bounded;
     use std::sync::atomic::Ordering;
 
@@ -404,5 +419,24 @@ mod tests {
         assert_eq!(batch_skip(5000, 1000, 4500), 500);
         assert_eq!(batch_skip(5000, 1000, 100), 0); // far behind → resync from oldest
         assert_eq!(batch_skip(5000, 1000, 5000), 1000); // current → empty
+    }
+
+    #[test]
+    fn recv_next_entry_flushes_pending_lines_then_parks_until_next_entry() {
+        let (tx, rx) = bounded::<LogEntry>(2);
+        let mut file = None;
+        let mut pending = 3;
+
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            tx.send(entry("after-quiescence")).unwrap();
+        });
+
+        let got = recv_next_entry(&rx, &mut file, &mut pending).unwrap();
+        assert_eq!(got.line, "after-quiescence");
+        assert_eq!(pending, 0);
+        sender.join().unwrap();
+
+        assert!(recv_next_entry(&rx, &mut file, &mut pending).is_none());
     }
 }

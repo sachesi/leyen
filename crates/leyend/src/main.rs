@@ -94,6 +94,9 @@ type DepJobs = Arc<Mutex<HashMap<String, DepJob>>>;
 
 #[derive(Clone)]
 struct Manager {
+    /// Tokio runtime entered on D-Bus method polls because `zbus` runs its
+    /// object server on `zruntime` so the GUI binary does not unify `zbus/tokio`.
+    rt: tokio::runtime::Handle,
     conn: Arc<OnceLock<Connection>>,
     dep_jobs: DepJobs,
     last_activity: Arc<Mutex<Instant>>,
@@ -110,6 +113,15 @@ struct Manager {
 }
 
 impl Manager {
+    async fn on_tokio<F: std::future::Future>(&self, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            let _guard = self.rt.enter();
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+
     fn touch(&self) {
         if let Ok(mut t) = self.last_activity.lock() {
             *t = Instant::now();
@@ -183,74 +195,87 @@ async fn current_runtime_readiness() -> RuntimeReadiness {
 #[zbus::interface(name = "io.github.sachesi.leyen.Manager")]
 impl Manager {
     async fn launch_game(&self, leyen_id: &str) -> Result<(), leyen_ipc::Error> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        self.wait_recovered().await;
-        // Dependency jobs mutate prefixes (wineserver, registry); launching a
-        // game mid-install would corrupt both. `install_dep` refuses while a
-        // game runs or launches — this is the same exclusion in the other
-        // direction, made atomic by marking the launch under the same lock.
-        let _launch = {
-            let jobs = self.dep_jobs.lock().map_err(|_| poisoned_lock_error())?;
-            if !jobs.is_empty() {
-                return Err(leyen_ipc::Error::Failed(
-                    "A dependency operation is in progress; try again when it finishes".to_string(),
-                ));
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            self.wait_recovered().await;
+            // Dependency jobs mutate prefixes (wineserver, registry); launching a
+            // game mid-install would corrupt both. `install_dep` refuses while a
+            // game runs or launches — this is the same exclusion in the other
+            // direction, made atomic by marking the launch under the same lock.
+            let _launch = {
+                let jobs = self.dep_jobs.lock().map_err(|_| poisoned_lock_error())?;
+                if !jobs.is_empty() {
+                    return Err(leyen_ipc::Error::Failed(
+                        "A dependency operation is in progress; try again when it finishes"
+                            .to_string(),
+                    ));
+                }
+                LaunchGuard::new()
+            };
+            let library = leyen_core::config::load_library().await.map_err(|e| {
+                log::error!("LaunchGame: failed to read the library: {e}");
+                leyen_ipc::Error::Failed(format!("Failed to read the game library: {e}"))
+            })?;
+            let Some((game, _group)) = find_game_by_leyen_id(&library, leyen_id) else {
+                log::error!("LaunchGame: no game for leyen_id '{leyen_id}'");
+                return Err(leyen_ipc::Error::Failed(format!(
+                    "No game with id '{leyen_id}'"
+                )));
+            };
+            let game = game.clone();
+            match leyen_core::launch::launch_game_headless(&game).await {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    log::error!(
+                        target: &format!("game:{}", game.id),
+                        "Launch of '{}' ({leyen_id}) failed: {e}",
+                        game.title
+                    );
+                    Err(leyen_ipc::Error::Failed(e.to_string()))
+                }
             }
-            LaunchGuard::new()
-        };
-        let library = leyen_core::config::load_library().await.map_err(|e| {
-            log::error!("LaunchGame: failed to read the library: {e}");
-            leyen_ipc::Error::Failed(format!("Failed to read the game library: {e}"))
-        })?;
-        let Some((game, _group)) = find_game_by_leyen_id(&library, leyen_id) else {
-            log::error!("LaunchGame: no game for leyen_id '{leyen_id}'");
-            return Err(leyen_ipc::Error::Failed(format!(
-                "No game with id '{leyen_id}'"
-            )));
-        };
-        let game = game.clone();
-        match leyen_core::launch::launch_game_headless(&game).await {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                log::error!(
-                    target: &format!("game:{}", game.id),
-                    "Launch of '{}' ({leyen_id}) failed: {e}",
-                    game.title
-                );
-                Err(leyen_ipc::Error::Failed(e.to_string()))
-            }
-        }
+        })
+        .await
     }
 
     async fn stop_game(&self, leyen_id: &str) -> Result<bool, leyen_ipc::Error> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        self.wait_recovered().await;
-        let library = leyen_core::config::load_library().await.map_err(|e| {
-            log::error!("StopGame: failed to read the library: {e}");
-            leyen_ipc::Error::Failed(format!("Failed to read the game library: {e}"))
-        })?;
-        let Some((game, _group)) = find_game_by_leyen_id(&library, leyen_id) else {
-            return Ok(false);
-        };
-        let game_id = game.id.clone();
-        leyen_core::launch::stop_game(&game_id)
-            .await
-            .map_err(|e| leyen_ipc::Error::Failed(e.to_string()))
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            self.wait_recovered().await;
+            let library = leyen_core::config::load_library().await.map_err(|e| {
+                log::error!("StopGame: failed to read the library: {e}");
+                leyen_ipc::Error::Failed(format!("Failed to read the game library: {e}"))
+            })?;
+            let Some((game, _group)) = find_game_by_leyen_id(&library, leyen_id) else {
+                return Ok(false);
+            };
+            let game_id = game.id.clone();
+            leyen_core::launch::stop_game(&game_id)
+                .await
+                .map_err(|e| leyen_ipc::Error::Failed(e.to_string()))
+        })
+        .await
     }
 
     async fn get_running_games(&self) -> Vec<leyen_ipc::RunningGameSnapshot> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        self.wait_recovered().await;
-        map_snapshots(leyen_core::launch::running_games_snapshot().await).await
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            self.wait_recovered().await;
+            map_snapshots(leyen_core::launch::running_games_snapshot().await).await
+        })
+        .await
     }
 
     async fn get_runtime_status(&self) -> RuntimeReadiness {
-        let _work = ActivityGuard::new();
-        self.touch();
-        current_runtime_readiness().await
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            current_runtime_readiness().await
+        })
+        .await
     }
 
     async fn get_logs(&self, since_offset: u64) -> (u64, Vec<leyen_ipc::LogEntry>) {
@@ -280,45 +305,48 @@ impl Manager {
         base_version: u64,
         #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
     ) -> Result<u64, leyen_ipc::Error> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        // Serialize saves: version check, write and bump must be atomic
-        // against a concurrent SaveLibrary.
-        let _save = self.save_lock.lock().await;
-        let current = self.library_version.load(Ordering::SeqCst);
-        if base_version != current {
-            return Err(leyen_ipc::Error::StaleLibraryVersion(format!(
-                "library version is {current}, the save was built against {base_version}; \
-                 reload and retry"
-            )));
-        }
-        let items = tokio::task::spawn_blocking(move || {
-            let text = String::from_utf8(toml_bytes).map_err(|_| {
-                warn!("SaveLibrary: payload is not valid UTF-8");
-                leyen_ipc::Error::Failed("Library payload is not valid UTF-8".to_string())
-            })?;
-            toml::from_str::<leyen_model::models::GamesConfig>(&text)
-                .map(|c| c.items)
-                .map_err(|e| {
-                    warn!("SaveLibrary: parse failed: {e}");
-                    // The message quotes the payload, and a NUL in a D-Bus string
-                    // makes the bus drop the daemon's connection.
-                    let e = e.to_string().replace('\0', "\u{fffd}");
-                    leyen_ipc::Error::Failed(format!("Library payload failed to parse: {e}"))
-                })
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            // Serialize saves: version check, write and bump must be atomic
+            // against a concurrent SaveLibrary.
+            let _save = self.save_lock.lock().await;
+            let current = self.library_version.load(Ordering::SeqCst);
+            if base_version != current {
+                return Err(leyen_ipc::Error::StaleLibraryVersion(format!(
+                    "library version is {current}, the save was built against {base_version}; \
+                     reload and retry"
+                )));
+            }
+            let items = tokio::task::spawn_blocking(move || {
+                let text = String::from_utf8(toml_bytes).map_err(|_| {
+                    warn!("SaveLibrary: payload is not valid UTF-8");
+                    leyen_ipc::Error::Failed("Library payload is not valid UTF-8".to_string())
+                })?;
+                toml::from_str::<leyen_model::models::GamesConfig>(&text)
+                    .map(|c| c.items)
+                    .map_err(|e| {
+                        warn!("SaveLibrary: parse failed: {e}");
+                        // The message quotes the payload, and a NUL in a D-Bus string
+                        // makes the bus drop the daemon's connection.
+                        let e = e.to_string().replace('\0', "\u{fffd}");
+                        leyen_ipc::Error::Failed(format!("Library payload failed to parse: {e}"))
+                    })
+            })
+            .await
+            .map_err(|e| leyen_ipc::Error::Failed(format!("Internal task error: {e}")))??;
+            if !leyen_core::config::save_library_merged(items).await {
+                return Err(leyen_ipc::Error::Failed(
+                    "Failed to persist the library".to_string(),
+                ));
+            }
+            let new_version = self.library_version.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Err(e) = Manager::library_changed(&emitter, new_version).await {
+                warn!("leyend: failed to emit LibraryChanged: {e}");
+            }
+            Ok(new_version)
         })
         .await
-        .map_err(|e| leyen_ipc::Error::Failed(format!("Internal task error: {e}")))??;
-        if !leyen_core::config::save_library_merged(items).await {
-            return Err(leyen_ipc::Error::Failed(
-                "Failed to persist the library".to_string(),
-            ));
-        }
-        let new_version = self.library_version.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Err(e) = Manager::library_changed(&emitter, new_version).await {
-            warn!("leyend: failed to emit LibraryChanged: {e}");
-        }
-        Ok(new_version)
     }
 
     async fn get_library_version(&self) -> u64 {
@@ -328,11 +356,14 @@ impl Manager {
     }
 
     async fn reload_settings(&self) {
-        let _work = ActivityGuard::new();
-        self.touch();
-        let settings = leyen_core::config::load_settings().await;
-        leyen_core::logging::apply_log_settings(&settings);
-        info!("leyend: settings reloaded");
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            let settings = leyen_core::config::load_settings().await;
+            leyen_core::logging::apply_log_settings(&settings);
+            info!("leyend: settings reloaded");
+        })
+        .await
     }
 
     async fn install_dep(
@@ -501,52 +532,59 @@ impl Manager {
         proton_path: &str,
         program: &str,
     ) -> Result<(), leyen_ipc::Error> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        self.wait_recovered().await;
-        // Same exclusion as a launch: no dependency job may be changing the
-        // prefix, and none may start until the program is registered.
-        let _launch = {
-            let jobs = self.dep_jobs.lock().map_err(|_| poisoned_lock_error())?;
-            if !jobs.is_empty() {
-                return Err(leyen_ipc::Error::Failed(
-                    "A dependency operation is in progress; try again when it finishes".to_string(),
-                ));
-            }
-            // A launch not yet registered as running is not seen below.
-            if LAUNCHES_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            self.wait_recovered().await;
+            // Same exclusion as a launch: no dependency job may be changing the
+            // prefix, and none may start until the program is registered.
+            let _launch = {
+                let jobs = self.dep_jobs.lock().map_err(|_| poisoned_lock_error())?;
+                if !jobs.is_empty() {
+                    return Err(leyen_ipc::Error::Failed(
+                        "A dependency operation is in progress; try again when it finishes"
+                            .to_string(),
+                    ));
+                }
+                // A launch not yet registered as running is not seen below.
+                if LAUNCHES_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+                    return Err(leyen_ipc::Error::Failed(
+                        "Cannot run a program in a prefix while a game is running".to_string(),
+                    ));
+                }
+                LaunchGuard::new()
+            };
+            if leyen_core::launch::is_any_game_running() {
                 return Err(leyen_ipc::Error::Failed(
                     "Cannot run a program in a prefix while a game is running".to_string(),
                 ));
             }
-            LaunchGuard::new()
-        };
-        if leyen_core::launch::is_any_game_running() {
-            return Err(leyen_ipc::Error::Failed(
-                "Cannot run a program in a prefix while a game is running".to_string(),
-            ));
-        }
-        leyen_core::prefix_tool::run_in_prefix(program, prefix, proton_path)
-            .await
-            .map_err(|e| {
-                warn!("RunInPrefix '{program}' in '{prefix}' failed: {e}");
-                leyen_ipc::Error::Failed(e)
-            })
+            leyen_core::prefix_tool::run_in_prefix(program, prefix, proton_path)
+                .await
+                .map_err(|e| {
+                    warn!("RunInPrefix '{program}' in '{prefix}' failed: {e}");
+                    leyen_ipc::Error::Failed(e)
+                })
+        })
+        .await
     }
 
     async fn get_dep_status(&self, prefix: &str) -> Result<leyen_ipc::DepStatus, leyen_ipc::Error> {
-        let _work = ActivityGuard::new();
-        self.touch();
-        let prefix = prefix.to_string();
-        let state = tokio::task::spawn_blocking(move || {
-            leyen_model::deps::read_prefix_dep_state_checked(&prefix)
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            let prefix = prefix.to_string();
+            let state = tokio::task::spawn_blocking(move || {
+                leyen_model::deps::read_prefix_dep_state_checked(&prefix)
+            })
+            .await
+            .map_err(|e| leyen_ipc::Error::Failed(e.to_string()))?
+            .map_err(leyen_ipc::Error::Failed)?;
+            Ok(leyen_ipc::DepStatus {
+                installed: state.installed.into_keys().collect(),
+            })
         })
         .await
-        .map_err(|e| leyen_ipc::Error::Failed(e.to_string()))?
-        .map_err(leyen_ipc::Error::Failed)?;
-        Ok(leyen_ipc::DepStatus {
-            installed: state.installed.into_keys().collect(),
-        })
     }
 
     async fn get_prefix_programs(&self) -> Vec<leyen_ipc::PrefixProgram> {
@@ -557,10 +595,13 @@ impl Manager {
     }
 
     async fn stop_prefix_program(&self, unit: &str) -> bool {
-        let _work = ActivityGuard::new();
-        self.touch();
-        self.wait_recovered().await;
-        leyen_core::prefix_tool::stop_program(unit).await
+        self.on_tokio(async move {
+            let _work = ActivityGuard::new();
+            self.touch();
+            self.wait_recovered().await;
+            leyen_core::prefix_tool::stop_program(unit).await
+        })
+        .await
     }
 
     #[zbus(signal)]
@@ -676,6 +717,7 @@ impl Manager {
 
         // Progress callback emits DepProgress. Called on the tokio runtime.
         let progress_ctx = Arc::new((conn.clone(), job_id.clone(), prefix.clone(), dep_id.clone()));
+        let rt = self.rt.clone();
         let on_progress = move |step: usize, total: usize, msg: String| {
             let ctx = progress_ctx.clone();
             let fraction = if total > 0 {
@@ -683,7 +725,7 @@ impl Manager {
             } else {
                 0.0
             };
-            tokio::spawn(async move {
+            rt.spawn(async move {
                 let (conn, job_id, prefix, dep_id) = (&ctx.0, &ctx.1, &ctx.2, &ctx.3);
                 if let Err(e) =
                     emit_dep_progress(conn, job_id, prefix, dep_id, "running", fraction, &msg).await
@@ -693,7 +735,7 @@ impl Manager {
             });
         };
 
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let _work = work;
             let mut job_guard = DepJobGuard::new(jobs, job_id.clone());
             let result = if install {
@@ -756,8 +798,6 @@ async fn emit_dep_finished(
 }
 
 fn main() -> anyhow::Result<()> {
-    // SAFETY: before the runtime below starts its worker threads.
-    unsafe { leyen_model::i18n::init() };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -773,6 +813,7 @@ async fn run() -> anyhow::Result<()> {
 
     let (recovered_tx, recovered) = tokio::sync::watch::channel(false);
     let manager = Manager {
+        rt: tokio::runtime::Handle::current(),
         conn: Arc::new(OnceLock::new()),
         dep_jobs: Arc::new(Mutex::new(HashMap::new())),
         last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -1085,3 +1126,6 @@ fn spawn_idle_exit(last_activity: Arc<Mutex<Instant>>, shutdown: Arc<tokio::sync
         }
     });
 }
+
+#[cfg(test)]
+mod tests;

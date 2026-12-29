@@ -269,6 +269,67 @@ fn a_shared_folder_is_read_only_unless_marked_writable() {
 }
 
 #[test]
+fn extra_sandbox_folders_mount_with_expected_permissions_under_bwrap() {
+    if let Err(reason) = is_available() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temp dir");
+    let home = temp.path().join("home");
+    let prefix = temp.path().join("prefix");
+    let writable_dir = home.join("Mods");
+    let readonly_dir = temp.path().join("assets");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/key"), "secret").unwrap();
+    std::fs::create_dir_all(prefix.join(".leyen/cache")).unwrap();
+    std::fs::create_dir_all(&writable_dir).unwrap();
+    std::fs::create_dir_all(&readonly_dir).unwrap();
+    std::fs::write(readonly_dir.join("data.pak"), "ok").unwrap();
+    let bus = temp.path().join("bus");
+    std::fs::write(&bus, "").unwrap();
+
+    let (shares, refused) =
+        shares_from(&[folder(&writable_dir, true), folder(&readonly_dir, false)]);
+    assert!(refused.is_empty(), "{refused:?}");
+
+    let mut request = request(&prefix);
+    request.proton_path = String::new();
+    request.shares = shares;
+    let mut host = host(&prefix);
+    host.home = home.clone();
+    host.bus_socket = bus;
+    host.shared_dir = temp.path().join("shared");
+    std::fs::create_dir_all(host.shared_dir.join("wine")).unwrap();
+    std::fs::create_dir_all(host.shared_dir.join("shm")).unwrap();
+    host.wayland_socket = None;
+    host.umu_writable = Vec::new();
+    host.umu_read_only = Vec::new();
+    let args = bwrap_args(&request, &host, &BTreeMap::new());
+
+    let filter = super::SeccompFilter::compile().expect("filter");
+    let mut command = std::process::Command::new(super::tools().unwrap().bwrap.clone());
+    command.args(&args);
+    command.args([
+        "/bin/sh",
+        "-c",
+        "set -e; touch \"$1/mod.txt\"; test -r \"$2/data.pak\"; ! touch \"$2/new\" 2>/dev/null; test ! -e \"$3/.ssh/key\"",
+        "sh",
+    ]);
+    command.arg(&writable_dir);
+    command.arg(&readonly_dir);
+    command.arg(&home);
+    filter.place_on_std_fd(&mut command).expect("filter fd");
+    let output = command.output().expect("bwrap runs");
+    assert!(
+        output.status.success(),
+        "sandbox extra folders failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(writable_dir.join("mod.txt").exists());
+    assert!(!readonly_dir.join("new").exists());
+}
+
+#[test]
 fn a_folder_that_would_undo_the_sandbox_is_refused() {
     let home = std::env::var("HOME").expect("a home directory");
 

@@ -1,68 +1,52 @@
-<svg
-    width="128"
-    height="128"
-    viewBox="0 0 128 128"
-    fill="none"
-    xmlns="http://www.w3.org/2000/svg"
->
-  <title>Leyen — game launcher</title>
-  <desc>A game controller, HIG app icon style.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <defs>
-    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#62a0ea" />
-      <stop offset="100%" stop-color="#3584e4" />
+    <linearGradient id="ly-bump" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#81878d"/>
+      <stop offset="100%" stop-color="#474d54"/>
     </linearGradient>
+    <linearGradient id="ly-body" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#6a9af2"/>
+      <stop offset="52%" stop-color="#4175da"/>
+      <stop offset="100%" stop-color="#2753a8"/>
+    </linearGradient>
+    <linearGradient id="ly-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="38%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ly-stroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#15326a" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#15326a" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="ly-well" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#15326a"/>
+      <stop offset="100%" stop-color="#2753a8"/>
+    </linearGradient>
+    <linearGradient id="ly-cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d7dade"/>
+      <stop offset="55%" stop-color="#c8cbce"/>
+      <stop offset="100%" stop-color="#adb1b6"/>
+    </linearGradient>
+    <linearGradient id="ly-dpad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e1ecff"/>
+      <stop offset="100%" stop-color="#aac2ec"/>
+    </linearGradient>
+    <clipPath id="ly-body-clip">
+      <path d="M22.5 14H41.5C48.6 14 53.2 18.2 54.8 25.2L57.8 39.2C59.1 45.2 55.5 49.4 50.2 48.8C45.4 48.2 43.2 45.2 41 41.8L38.8 38.4H25.2L23 41.8C20.8 45.2 18.6 48.2 13.8 48.8C8.5 49.4 4.9 45.2 6.2 39.2L9.2 25.2C10.8 18.2 15.4 14 22.5 14Z"/>
+    </clipPath>
   </defs>
-
-  <!-- ===== Gamepad body, centered on (64,64) ===== -->
-  <!-- front profile (darker, ~4px) -->
-  <path
-        d="M46 36 H82
-           C95 36 103 43 106 55
-           L112 78
-           C114 89 108 96 99 95
-           C90 94 86 89 82 83
-           L78 77 H50 L46 83
-           C42 89 38 94 29 95
-           C20 96 14 89 16 78
-           L22 55
-           C25 43 33 36 46 36 Z"
-        fill="#1a5fb4"
-    />
-  <!-- top surface: curved → gradient -->
-  <path
-        d="M46 32 H82
-           C95 32 103 39 106 51
-           L112 74
-           C114 85 108 92 99 91
-           C90 90 86 85 82 79
-           L78 73 H50 L46 79
-           C42 85 38 90 29 91
-           C20 92 14 85 16 74
-           L22 51
-           C25 39 33 32 46 32 Z"
-        fill="url(#body)"
-    />
-
-  <!-- ===== Left analog stick (upper-left), white ===== -->
-  <circle cx="41" cy="48" r="8" fill="#1a5fb4" />
-  <circle cx="41" cy="48" r="5" fill="#deddda" />
-
-  <!-- ===== Right analog stick (lower-center), white ===== -->
-  <circle cx="74" cy="63" r="8" fill="#1a5fb4" />
-  <circle cx="74" cy="63" r="5" fill="#deddda" />
-
-  <!-- ===== D-pad (lower-left), flat white plus ===== -->
-  <g fill="#ffffff">
-    <rect x="51" y="57" width="5" height="13" rx="2.5" />
-    <rect x="47" y="61" width="13" height="5" rx="2.5" />
-  </g>
-
-  <!-- ===== ABXY buttons ===== -->
-  <g stroke="#15539c" stroke-width="1">
-    <circle cx="89" cy="41.5" r="3.5" fill="#f6d32d" />
-    <circle cx="96" cy="49" r="3.5" fill="#ed333b" />
-    <circle cx="89" cy="56" r="3.5" fill="#33d17a" />
-    <circle cx="81.5" cy="49" r="3.5" fill="#bcd9fb" />
-  </g>
+  <path d="M14.2 16.8C15.4 13.2 18.2 11.4 22 11.4H25.2C26.4 11.4 27 12.2 27 13.4V16.8H14.2Z" fill="url(#ly-bump)"/>
+  <path d="M49.8 16.8C48.6 13.2 45.8 11.4 42 11.4H38.8C37.6 11.4 37 12.2 37 13.4V16.8H49.8Z" fill="url(#ly-bump)"/>
+  <path d="M22.5 14H41.5C48.6 14 53.2 18.2 54.8 25.2L57.8 39.2C59.1 45.2 55.5 49.4 50.2 48.8C45.4 48.2 43.2 45.2 41 41.8L38.8 38.4H25.2L23 41.8C20.8 45.2 18.6 48.2 13.8 48.8C8.5 49.4 4.9 45.2 6.2 39.2L9.2 25.2C10.8 18.2 15.4 14 22.5 14Z" fill="url(#ly-body)"/>
+  <path d="M22.5 14H41.5C48.6 14 53.2 18.2 54.8 25.2L57.8 39.2C59.1 45.2 55.5 49.4 50.2 48.8C45.4 48.2 43.2 45.2 41 41.8L38.8 38.4H25.2L23 41.8C20.8 45.2 18.6 48.2 13.8 48.8C8.5 49.4 4.9 45.2 6.2 39.2L9.2 25.2C10.8 18.2 15.4 14 22.5 14Z" fill="none" stroke="url(#ly-rim)" stroke-width="1.5" stroke-linejoin="round" clip-path="url(#ly-body-clip)"/>
+  <path d="M22.5 14H41.5C48.6 14 53.2 18.2 54.8 25.2L57.8 39.2C59.1 45.2 55.5 49.4 50.2 48.8C45.4 48.2 43.2 45.2 41 41.8L38.8 38.4H25.2L23 41.8C20.8 45.2 18.6 48.2 13.8 48.8C8.5 49.4 4.9 45.2 6.2 39.2L9.2 25.2C10.8 18.2 15.4 14 22.5 14Z" fill="none" stroke="url(#ly-stroke)" stroke-width="0.75" stroke-linejoin="round"/>
+  <circle cx="18.8" cy="23.2" r="4.3" fill="url(#ly-well)"/>
+  <circle cx="18.8" cy="23.2" r="2.7" fill="url(#ly-cap)" stroke="#15326a" stroke-opacity="0.28" stroke-width="0.6"/>
+  <circle cx="38.6" cy="32.2" r="4.3" fill="url(#ly-well)"/>
+  <circle cx="38.6" cy="32.2" r="2.7" fill="url(#ly-cap)" stroke="#15326a" stroke-opacity="0.28" stroke-width="0.6"/>
+  <path d="M25.4 28.4C26.2 28.4 26.75 28.95 26.75 29.75V30.85H27.85C28.65 30.85 29.2 31.4 29.2 32.2C29.2 33 28.65 33.55 27.85 33.55H26.75V34.65C26.75 35.45 26.2 36 25.4 36C24.6 36 24.05 35.45 24.05 34.65V33.55H22.95C22.15 33.55 21.6 33 21.6 32.2C21.6 31.4 22.15 30.85 22.95 30.85H24.05V29.75C24.05 28.95 24.6 28.4 25.4 28.4Z" fill="#15326a" opacity="0.32" transform="translate(0 0.6)"/>
+  <path d="M25.4 28.4C26.2 28.4 26.75 28.95 26.75 29.75V30.85H27.85C28.65 30.85 29.2 31.4 29.2 32.2C29.2 33 28.65 33.55 27.85 33.55H26.75V34.65C26.75 35.45 26.2 36 25.4 36C24.6 36 24.05 35.45 24.05 34.65V33.55H22.95C22.15 33.55 21.6 33 21.6 32.2C21.6 31.4 22.15 30.85 22.95 30.85H24.05V29.75C24.05 28.95 24.6 28.4 25.4 28.4Z" fill="url(#ly-dpad)"/>
+  <circle cx="45.2" cy="19.4" r="2.05" fill="#d28921" stroke="#15326a" stroke-opacity="0.35" stroke-width="0.6"/>
+  <circle cx="49" cy="23.2" r="2.05" fill="#e2738b" stroke="#15326a" stroke-opacity="0.35" stroke-width="0.6"/>
+  <circle cx="45.2" cy="27" r="2.05" fill="#68b05a" stroke="#15326a" stroke-opacity="0.35" stroke-width="0.6"/>
+  <circle cx="41.4" cy="23.2" r="2.05" fill="#20b0b3" stroke="#15326a" stroke-opacity="0.35" stroke-width="0.6"/>
 </svg>

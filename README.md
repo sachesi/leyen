@@ -1,7 +1,7 @@
 # Leyen
 
 Leyen keeps a library of Windows games and runs them with Proton through umu-launcher,
-written in Rust with GTK 4 and libadwaita. Each game gets its own Wine prefix or shares one
+written in Rust. Each game gets its own Wine prefix or shares one
 with its group, and a daemon on the session bus launches, tracks and stops them, so the
 window, the applications menu and the command line see the same running games.
 
@@ -15,8 +15,7 @@ sandbox does not launch the game.
   <img src="data/screenshots/group.png" width="49%" alt="A group opened on its page, with its five games">
 </p>
 
-You need GTK 4.22, libadwaita 1.9, bubblewrap, `nsenter` from util-linux, a session bus and a
-systemd user session.
+You need bubblewrap, `nsenter` from util-linux, a session bus, and a systemd user session.
 
 Groups with a prefix and a Proton their games inherit, playtime and the last session of
 every game, per-game launch arguments with `%command%`, MangoHud, Wayland, WoW64, NTSync
@@ -50,8 +49,6 @@ have `xUbuntu_26.04` in place of `Debian_Testing`:
     sudo apt update
     sudo apt install leyen
 
-Debian 13 and Ubuntu 24.04 ship a GTK and libadwaita older than Leyen needs.
-
 Arch Linux: the AUR package `leyen`, built from
 [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD), which each release tag updates.
 
@@ -62,8 +59,7 @@ The same packages are attached to each [release](https://github.com/sachesi/leye
     just build
     just install        # or: just prefix=$HOME/.local install
 
-Build needs Rust 1.92, `blueprint-compiler`, `just`, gettext and the development packages for
-GTK 4.22 and libadwaita 1.9. Details, other prefixes and removal are in
+Build needs Rust 1.92, `just`, and development packages for fontconfig, Wayland and xkbcommon. Details, other prefixes and removal are in
 [docs/installing.md](docs/installing.md).
 
 ## Documentation
@@ -76,6 +72,6 @@ GTK 4.22 and libadwaita 1.9. Details, other prefixes and removal are in
 - [Contributing](CONTRIBUTING.md), including where things are in the code, and
   [reporting a vulnerability](SECURITY.md)
 
-The interface is available in English and Ukrainian.
+The interface is available in English, Ukrainian and Russian.
 
 GPL-3.0-or-later.

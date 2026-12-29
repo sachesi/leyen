@@ -3,13 +3,12 @@
   rustPlatform,
   stdenv,
   pkg-config,
-  blueprint-compiler,
   just,
-  gettext,
-  glib,
-  wrapGAppsHook4,
-  gtk4,
-  libadwaita,
+  makeWrapper,
+  fontconfig,
+  wayland,
+  libxkbcommon,
+  vulkan-loader,
   bubblewrap,
   util-linux,
   coreutils,
@@ -32,7 +31,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../crates
       ../data
-      ../po
+      ../locale
       ../justfile
     ];
   };
@@ -46,11 +45,8 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
-    blueprint-compiler
     just
-    gettext
-    glib
-    wrapGAppsHook4
+    makeWrapper
   ];
 
   # just's setup hook would take over the build and check phases; cargo's do them.
@@ -59,28 +55,14 @@ rustPlatform.buildRustPackage {
   dontUseJustInstall = true;
 
   buildInputs = [
-    gtk4
-    libadwaita
+    fontconfig
+    wayland
+    libxkbcommon
+    vulkan-loader
   ];
 
-  # bwrap builds the sandbox every game runs in; nsenter puts a game in the process
-  # namespace its prefix is served from, which an idle sleep holds open; curl and
-  # gnutar fetch umu-launcher and winetricks when they are not in PATH. systemd-run
-  # and systemctl come from the system.
-  preFixup = ''
-    gappsWrapperArgs+=(--suffix PATH : ${
-      lib.makeBinPath [
-        bubblewrap
-        util-linux
-        coreutils
-        curl
-        gnutar
-      ]
-    })
-  '';
-
   # The justfile installs everything the build does not: desktop entry, metainfo, D-Bus
-  # service, icons, completions and catalogues. A destdir of / keeps it from refreshing
+  # service, icons, completions and Fluent catalogs. A destdir of / keeps it from refreshing
   # desktop caches and restarting a running daemon.
   installPhase = ''
     runHook preInstall
@@ -88,11 +70,31 @@ rustPlatform.buildRustPackage {
     runHook postInstall
   '';
 
+  # bwrap builds the sandbox every game runs in; nsenter puts a game in the process
+  # namespace its prefix is served from, which an idle sleep holds open; curl and
+  # gnutar fetch umu-launcher and winetricks when they are not in PATH. systemd-run
+  # and systemctl come from the system.
+  postFixup = ''
+    for bin in leyen leyend leyen-window; do
+      wrapProgram "$out/bin/$bin" \
+        --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ vulkan-loader wayland libxkbcommon ]}" \
+        --suffix PATH : "${
+          lib.makeBinPath [
+            bubblewrap
+            util-linux
+            coreutils
+            curl
+            gnutar
+          ]
+        }"
+    done
+  '';
+
   meta = {
     description = "Keep a library of Windows games and run them with Proton through umu-launcher";
     homepage = "https://github.com/sachesi/leyen";
     license = lib.licenses.gpl3Plus;
-    mainProgram = "leyen-gtk";
+    mainProgram = "leyen-window";
     platforms = lib.platforms.linux;
   };
 }

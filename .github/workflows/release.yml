@@ -128,7 +128,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Testing: stable's GTK and libadwaita are older than it needs.
           - name: Debian
             image: debian:forky
             artifact: debian
@@ -150,7 +149,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates git dpkg-dev \
-            cargo rustc just pkg-config blueprint-compiler gettext libgtk-4-dev libadwaita-1-dev libglib2.0-dev
+            cargo rustc just pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
@@ -184,7 +183,7 @@ jobs:
           Architecture: $arch
           Maintainer: sachesi <xsachesi@pm.me>
           Installed-Size: $(du -sk stage | cut -f1)
-          Depends: ${shlibs:+$shlibs, }libgtk-4-1 (>= 4.22), libadwaita-1-0 (>= 1.9), hicolor-icon-theme, bubblewrap, dbus, systemd, curl, tar
+          Depends: ${shlibs:+$shlibs, }libvulkan1, hicolor-icon-theme, bubblewrap, dbus, systemd, curl, tar
           Recommends: mangohud
           Section: games
           Priority: optional

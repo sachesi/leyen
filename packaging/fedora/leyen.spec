@@ -5,7 +5,7 @@
 
 Name:           leyen
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.9.1
+Version:        0.11.0
 Release:        1%{?dist}
 Summary:        Run Windows games with Proton
 
@@ -15,20 +15,16 @@ Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.
 # The crates the build needs, from the release, so that it runs without a network.
 Source1:        %{url}/releases/download/v%{version}/%{name}-%{version}-vendor.tar.xz
 
-BuildRequires:  cargo
-BuildRequires:  rust >= 1.92
-BuildRequires:  gcc
-BuildRequires:  blueprint-compiler
-BuildRequires:  desktop-file-utils
-BuildRequires:  gettext
 BuildRequires:  appstream
-BuildRequires:  pkgconfig(gtk4) >= 4.22
-BuildRequires:  pkgconfig(libadwaita-1) >= 1.9
-# glib-compile-resources builds the interface into the binary.
-BuildRequires:  pkgconfig(glib-2.0)
+BuildRequires:  cargo
+BuildRequires:  desktop-file-utils
+BuildRequires:  gcc
+BuildRequires:  rust >= 1.92
+BuildRequires:  pkgconfig(fontconfig)
+BuildRequires:  pkgconfig(wayland-client)
+BuildRequires:  pkgconfig(xkbcommon)
 
-Requires:       gtk4%{?_isa} >= 4.22
-Requires:       libadwaita%{?_isa} >= 1.9
+Requires:       vulkan-loader%{?_isa}
 Requires:       hicolor-icon-theme
 # Every game runs in a bubblewrap sandbox; without it a launch is refused.
 Requires:       bubblewrap
@@ -78,13 +74,12 @@ target="target/release"
 %endif
 install -Dpm 0755 "$target/leyen" %{buildroot}%{_bindir}/leyen
 install -Dpm 0755 "$target/leyend" %{buildroot}%{_bindir}/leyend
-install -Dpm 0755 "$target/leyen-gtk" %{buildroot}%{_bindir}/leyen-gtk
+install -Dpm 0755 "$target/leyen-window" %{buildroot}%{_bindir}/leyen-window
 
-install -d %{buildroot}%{_datadir}/applications %{buildroot}%{_metainfodir}
-msgfmt --desktop --template=data/%{app_id}.desktop -d po \
-  -o %{buildroot}%{_datadir}/applications/%{app_id}.desktop
-msgfmt --xml --template=data/%{app_id}.metainfo.xml -d po \
-  -o %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
+install -Dpm 0644 data/%{app_id}.desktop \
+  %{buildroot}%{_datadir}/applications/%{app_id}.desktop
+install -Dpm 0644 data/%{app_id}.metainfo.xml \
+  %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
 install -Dpm 0644 data/icons/hicolor/scalable/apps/%{app_id}.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
 install -Dpm 0644 data/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg \
@@ -101,11 +96,15 @@ install -Dpm 0644 data/completions/leyen.fish \
 install -Dpm 0644 data/completions/_leyen \
   %{buildroot}%{_datadir}/zsh/site-functions/_leyen
 
-for lang in $(cat po/LINGUAS); do
-  install -d %{buildroot}%{_datadir}/locale/$lang/LC_MESSAGES
-  msgfmt -o %{buildroot}%{_datadir}/locale/$lang/LC_MESSAGES/%{name}.mo po/$lang.po
+# English strings are compiled in; tag runtime Fluent catalogs with %%lang.
+: > %{name}.lang
+for catalog in locale/*/leyen.ftl; do
+  lang=$(basename "$(dirname "$catalog")")
+  [ "$lang" = "en-US" ] && continue
+  install -Dpm 0644 "$catalog" "%{buildroot}%{_datadir}/locale/${lang}/leyen.ftl"
+  echo "%%lang(${lang}) %{_datadir}/locale/${lang}/leyen.ftl" >> %{name}.lang
 done
-%find_lang %{name}
+sort -u -o %{name}.lang %{name}.lang
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.desktop
@@ -118,7 +117,7 @@ grep -qx 'Exec=%{_bindir}/leyend' \
 %doc README.md docs
 %{_bindir}/leyen
 %{_bindir}/leyend
-%{_bindir}/leyen-gtk
+%{_bindir}/leyen-window
 %{_datadir}/applications/%{app_id}.desktop
 %{_metainfodir}/%{app_id}.metainfo.xml
 %{_datadir}/dbus-1/services/%{app_id}.Daemon.service

@@ -4,26 +4,30 @@ What follows is the parts worth knowing and the places where Leyen does somethin
 
 ## The library
 
-The library lists groups first, then games, each by title; a game that is running moves to
-the top, outlined in the accent colour, with how long it has been running. Every game shows
-its playtime and when it was last played, every group how many games it holds, how many of
-them run and when one was last played.
+The library lists running games first under a Running section, followed by groups and
+standalone games, each by title. Every game shows its playtime and when it was last played
+(or how long it has been running), and every group shows how many games it holds, how many
+of them run and when one was last played.
 
-Clicking a game, or pressing Enter on it, launches it; doing it again stops it. The round
-button does the same. Stopping ends the game at once, without the chance to save that quitting
-from inside it gives; other games on its prefix keep running. Clicking a group opens it as a
-page of its own, with the group's title in the header, a button to edit it and one to add a
-game to it. Back, Escape or a swipe returns to the library.
+Clicking a game, or pressing Enter on it, launches it; doing it again stops it. The button
+at the end of the row does the same, and a secondary click or touch long-press opens a
+context menu to launch or stop, edit, view logs, open the game folder, or delete. Stopping
+ends the game at once, without the chance to save that quitting from inside it gives; other
+games on its prefix keep running. Clicking a group opens it as a page of its own, with the
+group's title in the header, a button to edit it and one to add a game to it; secondary
+click opens a context menu for the group. Back, Escape or a swipe returns to the library.
 
-Search (Ctrl+F, or just typing) looks through the titles of every game, including the ones
-inside groups, and through the titles of groups: a group that matches lists all its games.
+Search (Ctrl+F, or the search button in the toolbar) looks through the titles of every game,
+including the ones inside groups, and through the titles of groups: a group that matches
+lists all its games. Escape clears and hides the search bar.
 
 Closing the window while a game runs only hides it; opening Leyen again brings it back. It
 closes by itself once the last game ends.
 
 ## Adding and editing games
 
-"+" in the header adds a game or a group; inside a group it adds a game to that group. A game
+The toolbar holds separate buttons to add a group (Ctrl+Shift+N) and add a game (Ctrl+N);
+inside a group, adding a game puts it in that group. A game
 needs a title, an executable and a game folder. The game folder is the only one of your files
 the game will see, so Leyen does not guess it: name the game's install root, which for some
 games is the folder the executable sits in and for others — `Binaries/Win64/game.exe` with
@@ -127,14 +131,15 @@ folder and not its own.
 
 ## Running games and logs
 
-Running Games in the main menu lists what the daemon is tracking: the process it started,
+Running Games (Ctrl+R, or in the window menu) lists what the daemon is tracking: the process it started,
 how many processes belong to the game, how long it has run, its log and a stop button.
 Below the games are the programs running in a prefix, Wine Configuration, the Registry
 Editor or a program run by hand, with the prefix each runs in. Stopping one ends it and
 everything it started, without letting it save.
 
-Logs shows what games print and what Leyen itself does, for every game or one, following new
-lines as they arrive. The daemon keeps the last thousand lines; the log is also written to
+Logs (Ctrl+L, or in the window menu) shows what games print and what Leyen itself does,
+filtered by a game picker in the toolbar and following new lines as they arrive. The daemon
+keeps the last thousand lines; the log is also written to
 `~/.config/leyen/logs.jsonl`. What games print is always kept; which of Leyen's own errors,
 warnings and operations are is set under Logging in the preferences.
 

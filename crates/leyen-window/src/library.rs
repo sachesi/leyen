@@ -198,6 +198,53 @@ fn game_status(
     parts.join(" · ")
 }
 
+fn game_context_menu(game_id: String, game_dir: String, is_running: bool) -> View<Message> {
+    let play = if is_running {
+        MenuItem::new(tr!("stop-game"), Message::Play(game_id.clone())).destructive()
+    } else {
+        MenuItem::new(tr!("launch-game"), Message::Play(game_id.clone()))
+    };
+    let primary = vec![
+        play,
+        MenuItem::new(tr!("edit-game"), Message::EditGame(game_id.clone())),
+    ];
+    let mut tools = vec![MenuItem::new(
+        tr!("view-game-logs"),
+        Message::ShowLogs(Some(game_id.clone())),
+    )];
+    if !game_dir.trim().is_empty() {
+        tools.push(MenuItem::new(
+            tr!("open-game-folder"),
+            Message::OpenFolder(game_dir),
+        ));
+    }
+    let danger = vec![
+        MenuItem::new(tr!("delete-game"), Message::Delete(game_id))
+            .destructive()
+            .enabled(!is_running),
+    ];
+    menu([primary, tools, danger])
+}
+
+fn group_context_menu(group_id: String, prefix_path: String, has_running: bool) -> View<Message> {
+    let mut primary = vec![
+        MenuItem::new(tr!("open-group"), Message::OpenGroup(group_id.clone())),
+        MenuItem::new(tr!("edit-group"), Message::EditGroup(group_id.clone())),
+    ];
+    if !prefix_path.trim().is_empty() {
+        primary.push(MenuItem::new(
+            tr!("open-prefix-folder"),
+            Message::OpenFolder(prefix_path),
+        ));
+    }
+    let danger = vec![
+        MenuItem::new(tr!("delete-group"), Message::Delete(group_id))
+            .destructive()
+            .enabled(!has_running),
+    ];
+    menu([primary, danger])
+}
+
 pub fn game_row(
     shelf: &Shelf,
     game: &Game,
@@ -205,13 +252,14 @@ pub fn game_row(
     running: &Running,
 ) -> View<Message> {
     let snapshot = running.get(&game.id);
-    let (play_icon, play_name) = if snapshot.is_some() {
+    let is_running = snapshot.is_some();
+    let (play_icon, play_name) = if is_running {
         ("media-playback-stop-symbolic", tr!("stop-game"))
     } else {
         ("media-playback-start-symbolic", tr!("launch-game"))
     };
     let play = icon_button(play_icon, play_name).on_press(Message::Play(game.id.clone()));
-    let play = if snapshot.is_some() {
+    let play = if is_running {
         play.destructive()
     } else {
         play.flat()
@@ -224,11 +272,13 @@ pub fn game_row(
             shelf.icons.contains(&format!("game:{}", game.id)),
             "input-gaming-symbolic",
         ));
-    let row = if snapshot.is_some() {
+    let row = if is_running {
         row.suffix(badge(tr!("running"), BadgeKind::Accent))
     } else {
         row
     };
+    let menu_id = game.id.clone();
+    let menu_dir = game.game_dir.clone();
     row.suffix(
         icon_button("document-edit-symbolic", tr!("edit-game"))
             .flat()
@@ -236,6 +286,7 @@ pub fn game_row(
     )
     .suffix(play)
     .on_press(Message::Play(game.id.clone()))
+    .context_menu(move || game_context_menu(menu_id.clone(), menu_dir.clone(), is_running))
     .key(("game", game.id.clone()))
     .into()
 }
@@ -267,6 +318,7 @@ fn group_row(shelf: &Shelf, group: &GameGroup, running: &Running) -> View<Messag
         }
         parts.join(" · ")
     };
+    let has_running = !started.is_empty();
     let row = list_row(group.title.clone())
         .subtitle(subtitle)
         .ellipsize()
@@ -275,7 +327,7 @@ fn group_row(shelf: &Shelf, group: &GameGroup, running: &Running) -> View<Messag
             shelf.icons.contains(&format!("group:{}", group.id)),
             "folder-symbolic",
         ));
-    let row = if started.is_empty() {
+    let row = if !has_running {
         row
     } else {
         let running_count = u32::try_from(started.len()).unwrap_or(u32::MAX);
@@ -284,8 +336,11 @@ fn group_row(shelf: &Shelf, group: &GameGroup, running: &Running) -> View<Messag
             BadgeKind::Accent,
         ))
     };
+    let menu_id = group.id.clone();
+    let menu_prefix = group.defaults.prefix_path.clone();
     row.suffix(icon("go-next-symbolic", 16.0).hidden_from_access())
         .on_press(Message::OpenGroup(group.id.clone()))
+        .context_menu(move || group_context_menu(menu_id.clone(), menu_prefix.clone(), has_running))
         .key(("group", group.id.clone()))
         .into()
 }
@@ -298,7 +353,14 @@ pub fn runtime_banner(umu_ready: bool, winetricks_ready: bool) -> Option<View<Me
         (false, true) => tr!("banner-downloading-umu"),
         (true, false) => tr!("banner-downloading-winetricks"),
     };
-    Some(banner(text).key("runtime-banner").into())
+    Some(
+        banner(text)
+            .clamp(652.0, 652.0)
+            .align(Align::Fill, Align::Center)
+            .margin(Insets::xy(16.0, 6.0))
+            .key("runtime-banner")
+            .into(),
+    )
 }
 
 /// The library's page: optional collapsible search bar, then grouped sections,
@@ -312,9 +374,6 @@ pub fn library_page(
     banner: Option<View<Message>>,
 ) -> Page<Message> {
     let mut parts: Vec<View<Message>> = Vec::new();
-    if let Some(banner) = banner {
-        parts.push(banner);
-    }
     if !loaded {
         parts.push(column(Vec::<View<Message>>::new()).into());
     } else if shelf.items.is_empty() {
@@ -399,7 +458,11 @@ pub fn library_page(
             .autofocus()
             .key(SEARCH),
     );
-    let page = Page::scrolled(sections(parts)).pinned(pinned_search);
+    let pinned: View<Message> = match banner {
+        Some(banner) => col![banner, pinned_search].into(),
+        None => pinned_search,
+    };
+    let page = Page::scrolled(sections(parts)).pinned(pinned);
     let page = if !shelf.items.is_empty() {
         page.action(
             icon_button("system-search-symbolic", tr!("search-games"))

@@ -122,7 +122,7 @@ fn a_custom_prefix_is_suggested_from_the_title_and_unsaved_back_asks_to_discard(
     window.press("Keep Editing");
     assert!(!window.shows("Discard Changes?"));
     assert!(window.shows("Add Game"));
-    window.press("Cancel");
+    window.press("Back");
     window.press("Discard");
     assert!(window.with(|app| app.screens.is_empty()));
     assert!(window.shows("Alpha"));
@@ -518,17 +518,18 @@ fn adaptive_window_renders_narrow_and_wide_layouts_and_logs_cleanly() {
     assert!(window.shows("Add Game"));
     assert!(!window.shows("Cancel"));
 
-    // Maximum main-window size adapts cleanly without horizontal overflow.
+    // Maximum main-window size uses the same Back + Add toolbar without a duplicate Cancel button.
     window.resize(MAIN_WINDOW_MAX_SIZE.0 as f32, MAIN_WINDOW_MAX_SIZE.1 as f32);
     assert!(window.shows("Add Game"));
     assert!(!window.shows("Cancel"));
     window.press("Back");
     assert!(window.shows("Alpha"));
 
-    // Logs secondary window shows pinned filter in both empty and populated states.
+    // Logs secondary window shows the toolbar game filter in both empty and populated states.
     window.send(Message::ShowLogs(None));
     assert_eq!(window.window_count(), 2);
     assert!(window.shows("No Logs"));
+    assert!(window.shows("Game"));
     window.send(Message::Log(Log::Pulled {
         full: true,
         next: 2,

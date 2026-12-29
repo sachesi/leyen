@@ -95,7 +95,10 @@ pub fn tools_section(
                 .into(),
             list_row(tr!("run-a-program"))
                 .subtitle(tr!("run-a-program-subtitle"))
-                .prefix(icon("system-run-symbolic", 16.0).opacity(meridian_toolkit::style::DIM))
+                .prefix(
+                    icon("application-x-executable-symbolic", 16.0)
+                        .opacity(meridian_toolkit::style::DIM),
+                )
                 .on_press(Message::Tool(Tool::Run))
                 .into(),
         ],

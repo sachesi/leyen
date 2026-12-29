@@ -389,6 +389,10 @@ impl GameForm {
             && !self.game_dir.trim().is_empty()
     }
 
+    pub fn can_submit(&self) -> bool {
+        self.complete() && !self.saving
+    }
+
     fn can_save(&self) -> bool {
         self.complete()
             && (!self.custom_icon || !self.icon.trim().is_empty())
@@ -435,7 +439,7 @@ impl GameForm {
         }
     }
 
-    pub fn page(&self, narrow: bool) -> Page<Message> {
+    pub fn page(&self) -> Page<Message> {
         let (title, subtitle, save_label) = match (&self.original, self.selected_group_ref()) {
             (Some(game), _) => (game.title.clone(), Some(tr!("game-settings")), tr!("save")),
             (None, Some(group)) => (tr!("add-game"), Some(group.title.clone()), tr!("add")),
@@ -635,17 +639,12 @@ impl GameForm {
 
         let save = button(save_label)
             .suggested()
-            .enabled(self.complete() && !self.saving)
+            .enabled(self.can_submit())
             .on_press(Message::Save);
         let page = Page::scrolled(sections(parts)).title(title);
         let page = match subtitle {
             Some(subtitle) => page.subtitle(subtitle),
             None => page,
-        };
-        let page = if narrow {
-            page
-        } else {
-            page.action(button(tr!("cancel")).on_press(Message::Back))
         };
         page.action(save)
     }

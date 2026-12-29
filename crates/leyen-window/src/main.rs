@@ -42,6 +42,18 @@ impl log::Log for StderrLogger {
 
 static LOGGER: StderrLogger = StderrLogger;
 
+pub(crate) fn app_about() -> About {
+    About::default()
+        .name("Leyen")
+        .icon(leyen_model::APP_ID)
+        .version(env!("CARGO_PKG_VERSION"))
+        .developer("sachesi")
+        .website("https://github.com/sachesi/leyen")
+        .issues("https://github.com/sachesi/leyen/issues")
+        .license("GPL-3.0-or-later")
+        .comments(tr!("about-summary"))
+}
+
 fn main() -> std::process::ExitCode {
     let level = match std::env::var("LEYEN_LOG").as_deref() {
         Ok("debug") => log::LevelFilter::Debug,
@@ -54,15 +66,7 @@ fn main() -> std::process::ExitCode {
     // Before the window, so the library never looks for an icon mid-rename.
     migrate::migrate_legacy_app_id();
 
-    let about = About::default()
-        .name("Leyen")
-        .icon(leyen_model::APP_ID)
-        .version(env!("CARGO_PKG_VERSION"))
-        .developer("sachesi")
-        .website("https://github.com/sachesi/leyen")
-        .issues("https://github.com/sachesi/leyen/issues")
-        .license("GPL-3.0-or-later")
-        .comments(tr!("about-summary"));
+    let about = app_about();
     let shortcuts = vec![
         ShortcutSection {
             title: tr!("section-general"),

@@ -132,13 +132,6 @@ impl App for Leyen {
                     self.sender.open_file(path);
                 }
             }
-            Message::Back => {
-                if self.top_form_dirty() {
-                    self.asked = Some(Asked::Discard);
-                } else {
-                    self.screens.pop();
-                }
-            }
             Message::PopTo(remaining) => {
                 if self.asked.is_some() || self.preferences.is_some() {
                     return;
@@ -457,8 +450,7 @@ impl App for Leyen {
         }
     }
 
-    fn body(&self, cx: &Context) -> Body<Message> {
-        let narrow = cx.narrow();
+    fn body(&self, _cx: &Context) -> Body<Message> {
         let banner = self.runtime.and_then(|runtime| {
             library::runtime_banner(runtime.umu_ready, runtime.winetricks_ready)
         });
@@ -477,8 +469,8 @@ impl App for Leyen {
                     Some(group) => library::group_page(&self.shelf, group, &self.running),
                     None => Page::new(empty()),
                 },
-                Screen::Game(form) => form.page(narrow),
-                Screen::GroupForm(form) => form.page(narrow),
+                Screen::Game(form) => form.page(),
+                Screen::GroupForm(form) => form.page(),
                 Screen::Dependencies(page) => page.page(),
             };
             pages.push(page);
@@ -488,19 +480,9 @@ impl App for Leyen {
         let dep_confirm = self
             .active_dependencies()
             .and_then(Dependencies::confirm_alert);
-        let running_label = if self.running.is_empty() {
-            tr!("running-games")
-        } else {
-            tr!("running-games-count", count = self.running.len())
-        };
         let mut body = Body::pages(pages, Message::PopTo)
-            .menu(vec![
-                vec![
-                    MenuItem::new(running_label, Message::ShowRunning),
-                    MenuItem::new(tr!("logs"), Message::ShowLogs(None)),
-                ],
-                vec![MenuItem::new(tr!("preferences"), Message::ShowPreferences)],
-            ])
+            .menu_bar(super::menu_bar::build(self))
+            .app_menu_preferences(super::menu_bar::app_menu_preferences())
             .shortcuts(self.shortcut_sections())
             .shortcut("<Control>comma", Message::ShowPreferences)
             .shortcut("<Control>r", Message::ShowRunning)

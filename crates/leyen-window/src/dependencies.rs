@@ -386,7 +386,7 @@ impl Dependencies {
                     )
                     .suffix(
                         icon_button("user-trash-symbolic", remove_tip)
-                            .destructive()
+                            .flat()
                             .enabled(!busy)
                             .on_press(dep(Dep::Run(Operation::Remove, profile.id))),
                     )
@@ -409,9 +409,18 @@ impl Dependencies {
         }
     }
 
+    fn search_field(&self) -> SearchEntry<Message> {
+        search_entry(
+            &self.search,
+            tr!("search-dependencies-placeholder"),
+            |text| Message::Dep(Dep::Search(text)),
+        )
+        .enabled(self.job.is_none())
+    }
+
     /// The scrollable body of the dependency list, shared by the pushed page
     /// and the Preferences subpage.
-    pub fn content(&self) -> Sections<Message> {
+    fn sections_view(&self, include_search: bool) -> Sections<Message> {
         let query = self.search.trim().to_lowercase();
         let matches = |profile: &DepProfile| {
             query.is_empty()
@@ -446,13 +455,10 @@ impl Dependencies {
                 None => groups.push((profile.category.to_string(), vec![self.row(profile)])),
             }
         }
-        let search = search_entry(
-            &self.search,
-            tr!("search-dependencies-placeholder"),
-            |text| Message::Dep(Dep::Search(text)),
-        )
-        .enabled(self.job.is_none());
-        let mut parts: Vec<View<Message>> = vec![search.into()];
+        let mut parts: Vec<View<Message>> = Vec::new();
+        if include_search {
+            parts.push(self.search_field().into());
+        }
         if groups.is_empty() {
             parts.push(
                 empty_state("edit-find-symbolic", tr!("no-results-title"))
@@ -472,7 +478,7 @@ impl Dependencies {
     /// Body for [`SettingsDialog::subpage`], with top breathing room below the
     /// subpage header.
     pub fn subpage_content(&self) -> View<Message> {
-        self.content()
+        self.sections_view(true)
             .margin(Insets {
                 top: 8.0,
                 ..Insets::default()
@@ -498,7 +504,8 @@ impl Dependencies {
     }
 
     pub fn page(&self) -> Page<Message> {
-        Page::scrolled(self.content())
+        Page::scrolled(self.sections_view(false))
+            .pinned(search_bar(true, self.search_field()))
             .title(tr!("manage-dependencies"))
             .subtitle(self.subtitle())
     }

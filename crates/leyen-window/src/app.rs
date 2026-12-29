@@ -2,6 +2,7 @@
 //! and running games windows, and what the daemon tells of them.
 
 mod handlers;
+mod menu_bar;
 
 use std::collections::HashSet;
 
@@ -79,7 +80,6 @@ pub enum Message {
     StopProgram(String),
     OpenGroup(String),
     OpenFolder(String),
-    Back,
     PopTo(usize),
     DiscardConfirmed,
     AddGame,

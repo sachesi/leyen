@@ -77,6 +77,10 @@ impl GroupForm {
             && (!self.custom_prefix || !self.prefix.trim().is_empty())
     }
 
+    pub fn can_submit(&self) -> bool {
+        !self.title.trim().is_empty() && !self.saving
+    }
+
     pub fn adding(settings: GlobalSettings) -> Self {
         let protons = ProtonChoices::new(&settings);
         let proton = protons.position("Default");
@@ -227,7 +231,7 @@ impl GroupForm {
         }
     }
 
-    pub fn page(&self, narrow: bool) -> Page<Message> {
+    pub fn page(&self) -> Page<Message> {
         let (title, subtitle, save_label) = match &self.original {
             Some(group) => (
                 group.title.clone(),
@@ -332,17 +336,12 @@ impl GroupForm {
         }
         let save = button(save_label)
             .suggested()
-            .enabled(!self.title.trim().is_empty() && !self.saving)
+            .enabled(self.can_submit())
             .on_press(Message::Save);
         let page = Page::scrolled(sections(parts)).title(title);
         let page = match subtitle {
             Some(subtitle) => page.subtitle(subtitle),
             None => page,
-        };
-        let page = if narrow {
-            page
-        } else {
-            page.action(button(tr!("cancel")).on_press(Message::Back))
         };
         page.action(save)
     }

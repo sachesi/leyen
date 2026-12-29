@@ -1,4 +1,4 @@
-use leyen_model::i18n::gettext;
+use leyen_model::tr;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -325,7 +325,7 @@ fn running_sessions_version(sessions: &[RunningGameSession]) -> u64 {
     // transitions. Deliberately exclude `tracked_pid_count`: Wine/Proton spawn and
     // reap helper processes constantly, so the scope's pid count flutters on every
     // monitor tick. Hashing it bumped the version each second while a game ran,
-    // forcing a full library teardown+rebuild on the GTK main thread every tick.
+    // forcing a full library refresh on the window thread every tick.
     let mut hasher = DefaultHasher::new();
     for session in &ordered {
         session.game_id.hash(&mut hasher);
@@ -716,8 +716,7 @@ static RUNNING_SESSIONS_VERSION_CACHE: AtomicU64 = AtomicU64::new(0);
 static SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Lock-free mirror of "is any game running", kept in sync with the snapshot
-/// cache by the monitor. Lets the GTK main thread (per-second timer, window
-/// close handler) answer without taking the `RwLock`.
+/// cache by the monitor. Lets callers check without taking the `RwLock`.
 static ANY_GAME_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Notified (on the tokio runtime) whenever running-session state is
@@ -1874,9 +1873,7 @@ async fn launch_game_managed(
     let _umu = UmuReservation::reserve();
     // Block launch while umu-launcher is being downloaded.
     if UMU_DOWNLOADING.load(Ordering::Relaxed) {
-        return Err(LaunchError::Other(gettext(
-            "umu-launcher is still downloading, please wait…",
-        )));
+        return Err(LaunchError::Other(tr!("umu-still-downloading")));
     }
 
     // Block launch if umu-run is simply not available.
@@ -1887,9 +1884,7 @@ async fn launch_game_managed(
             false
         })
     {
-        return Err(LaunchError::Other(gettext(
-            "umu-launcher is not installed. Please check your internet connection and restart.",
-        )));
+        return Err(LaunchError::Other(tr!("umu-not-installed")));
     }
 
     // The launch runs inside a transient systemd user scope; without a reachable
@@ -1898,9 +1893,7 @@ async fn launch_game_managed(
         .await
         .unwrap_or(false)
     {
-        return Err(LaunchError::Other(gettext(
-            "A systemd user session is required to launch games.",
-        )));
+        return Err(LaunchError::Other(tr!("systemd-required-launch")));
     }
 
     // No sandbox, no launch.
@@ -1922,19 +1915,17 @@ async fn launch_game_managed(
 
     // Never guessed; a game from before the setting has none.
     if game.game_dir.trim().is_empty() {
-        return Err(LaunchError::Other(gettext(
-            "Set this game's folder in its settings",
-        )));
+        return Err(LaunchError::Other(tr!("game-folder-not-set")));
     }
 
     if is_game_running(&game.id) {
-        return Err(LaunchError::Other(gettext("This game is already running")));
+        return Err(LaunchError::Other(tr!("game-already-running")));
     }
 
     // Held until the session is registered (or the launch fails); covers the
     // whole pre-registration window the running check above can't see.
     let Some(_launch_claim) = LaunchClaim::try_claim(&game.id) else {
-        return Err(LaunchError::Other(gettext("This game is already running")));
+        return Err(LaunchError::Other(tr!("game-already-running")));
     };
     let _prefix_claim = if prefix_path.is_empty() {
         None
@@ -1942,9 +1933,7 @@ async fn launch_game_managed(
         Some(claim_prefix(&prefix_path).await)
     };
     if crate::prefix_tool::is_running_in(&prefix_path) {
-        return Err(LaunchError::Other(gettext(
-            "A program is running in this game's prefix; close it first.",
-        )));
+        return Err(LaunchError::Other(tr!("prefix-program-running")));
     }
 
     // Fail fast on a missing executable: without this, umu/wine only surface it
@@ -1959,7 +1948,7 @@ async fn launch_game_managed(
                 target: &format!("game:{}", game.id),
                 "Executable for '{}' does not exist: {}", game.title, game.exe_path
             );
-            return Err(LaunchError::Other(gettext("Game executable was not found")));
+            return Err(LaunchError::Other(tr!("game-exe-not-found")));
         }
     }
 
@@ -1984,9 +1973,7 @@ async fn launch_game_managed(
                         target: &format!("game:{}", game.id),
                         "Proton path for '{}' does not exist: {}", game.title, path
                     );
-                    return Err(LaunchError::Other(gettext(
-                        "Selected Proton version was not found",
-                    )));
+                    return Err(LaunchError::Other(tr!("proton-version-not-found")));
                 }
             }
             env_vars.push(("PROTONPATH".to_string(), path.clone()));
@@ -2008,9 +1995,7 @@ async fn launch_game_managed(
     match occupant {
         PrefixOccupant::Nobody => {}
         PrefixOccupant::OtherProton => {
-            return Err(LaunchError::Other(gettext(
-                "A game with another Proton is running in this prefix; close it first.",
-            )));
+            return Err(LaunchError::Other(tr!("prefix-different-proton-running")));
         }
         PrefixOccupant::SameProton => {
             // The wineserver looks the executable up in the sandbox of the game
@@ -2023,9 +2008,7 @@ async fn launch_game_managed(
             .await
             .unwrap_or(true);
             if !reachable {
-                return Err(LaunchError::Other(gettext(
-                    "The game running in this prefix cannot reach this game's folder; close it first or share the folder with it.",
-                )));
+                return Err(LaunchError::Other(tr!("prefix-game-cannot-reach-folder")));
             }
             env_vars.push(("PROTON_VERB".to_string(), "run".to_string()));
         }
@@ -2114,9 +2097,7 @@ async fn launch_game_managed(
     // other side of a symlink — is not there once the sandbox is up.
     let exe = Path::new(&game.exe_path);
     if !exe.starts_with(game.game_dir.trim()) && !exe.starts_with(&prefix_path) {
-        return Err(LaunchError::Other(gettext(
-            "The executable is outside the game folder",
-        )));
+        return Err(LaunchError::Other(tr!("exe-outside-game-folder")));
     }
 
     // The game's own folder first; without it there is nothing to run. A
@@ -2270,7 +2251,7 @@ async fn finish_launch(
         .iter()
         .find(|(key, _)| key == "GAMEID")
         .map(|(_, value)| value.clone());
-    // Spawn process in blocking thread — fork() blocks, don't stall GTK main loop
+    // Spawn process in a blocking thread so fork() does not stall the async runtime.
     let spawned = tokio::task::spawn_blocking(move || {
         let mut cmd = scoped;
         cmd.stdin(Stdio::null());
@@ -2289,7 +2270,7 @@ async fn finish_launch(
             .map_err(|e| LaunchError::Other(format!("Failed to launch: {}", e)))?;
         let pid = child
             .id()
-            .ok_or_else(|| LaunchError::Other(gettext("Failed to get child PID")))?;
+            .ok_or_else(|| LaunchError::Other(tr!("failed-get-child-pid")))?;
         let child_stdout = child.stdout.take();
         let child_stderr = child.stderr.take();
         Ok::<_, LaunchError>((child, pid, child_stdout, child_stderr))
@@ -2340,7 +2321,7 @@ async fn finish_launch(
         let _ = tokio::task::spawn_blocking(move || stop_scope_verified(&unit)).await;
         let _ = child.wait().await;
         crate::sandbox::release_namespace(&prefix_path).await;
-        return Err(LaunchError::Other(gettext("This game is already running")));
+        return Err(LaunchError::Other(tr!("game-already-running")));
     }
 
     // Monotonic start instant for playtime: immune to wall-clock steps that
@@ -2410,7 +2391,7 @@ async fn finish_launch(
         target: &format!("game:{}", game.id),
         "Spawned '{}' with pid {}", game.title, child_pid
     );
-    notices.push(gettext("Launching {}...").replacen("{}", &game.title, 1));
+    notices.push(tr!("launching-game-notice", title = &game.title));
     Ok(LaunchReport { notices })
 }
 

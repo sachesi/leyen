@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use leyen_model::i18n::gettext;
+use leyen_model::tr;
 use sha2::{Digest, Sha256};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -106,7 +106,7 @@ fn start_holder(unit: &str) -> Result<u32, String> {
     {
         return Ok(pid);
     }
-    let failed = || gettext("The sandbox's process namespace could not be created.");
+    let failed = || tr!("sandbox-pidns-failed");
     let tools = tools()?;
     let sleep = super::find_program_unresolved("sleep").ok_or_else(failed)?;
     let shared = shared_dir();

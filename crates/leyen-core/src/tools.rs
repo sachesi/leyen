@@ -8,6 +8,6 @@ pub fn join_err(e: tokio::task::JoinError) -> String {
     if e.is_panic() {
         format!("blocking task panicked: {e}")
     } else {
-        format!("blocking task cancelled: {e}")
+        format!("blocking task canceled: {e}")
     }
 }

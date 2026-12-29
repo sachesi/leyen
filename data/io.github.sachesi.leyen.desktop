@@ -1,11 +1,20 @@
 [Desktop Entry]
+Name[ru]=Leyen
+Name[uk]=Leyen
 Name=Leyen
+GenericName[ru]=Запуск игр
+GenericName[uk]=Запуск ігор
 GenericName=Game Launcher
+Comment[ru]=Запуск игр для Windows через Proton
+Comment[uk]=Запуск ігор для Windows через Proton
 Comment=Run Windows games with Proton
-Exec=leyen-gtk
+Exec=leyen-window
 Icon=io.github.sachesi.leyen
 Terminal=false
 Type=Application
 Categories=Game;
+Keywords[ru]=wine;proton;umu;windows;вайн;протон;виндовс;игры;
+Keywords[uk]=wine;proton;umu;windows;вайн;протон;віндовс;ігри;
 Keywords=wine;proton;umu;windows;
 StartupNotify=true
+StartupWMClass=io.github.sachesi.leyen

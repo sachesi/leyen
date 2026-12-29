@@ -9,8 +9,8 @@ use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use leyen_model::i18n::gettext;
 use leyen_model::models::SandboxFolder;
+use leyen_model::tr;
 use log::{info, warn};
 use tokio::process::Command as AsyncCommand;
 
@@ -95,7 +95,7 @@ pub fn any_running() -> bool {
 pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Result<(), String> {
     let prefix = prefix.trim().to_string();
     if prefix.is_empty() {
-        return Err(gettext("Prefix path is required"));
+        return Err(tr!("prefix-path-required"));
     }
     let (label, game_id, working_dir) = match program {
         "winecfg" | "regedit" => (program.to_string(), format!("leyen-{program}"), None),
@@ -106,7 +106,7 @@ pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Re
                 .await
                 .unwrap_or(false);
             if !file.is_absolute() || !is_file {
-                return Err(gettext("“{}” is not a file").replacen("{}", path, 1));
+                return Err(tr!("path-not-a-file", path = path));
             }
             let label = file
                 .file_name()
@@ -124,17 +124,13 @@ pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Re
         .await
         .unwrap_or(false)
     {
-        return Err(gettext(
-            "umu-launcher is not installed. Please check your internet connection and restart.",
-        ));
+        return Err(tr!("umu-not-installed"));
     }
     if !tokio::task::spawn_blocking(systemd_user_available)
         .await
         .unwrap_or(false)
     {
-        return Err(gettext(
-            "A systemd user session is required to run programs in a prefix.",
-        ));
+        return Err(tr!("systemd-required-prefix-tool"));
     }
     // Wine runs here too: sandboxed like a game, refused the same way.
     tokio::task::spawn_blocking(is_available)
@@ -205,9 +201,11 @@ pub async fn run_in_prefix(program: &str, prefix: &str, proton_path: &str) -> Re
             // would otherwise idle until the next game on the prefix ends.
             drop(lease);
             crate::sandbox::release_namespace(&prefix).await;
-            return Err(gettext("Failed to run {}: {}")
-                .replacen("{}", &label, 1)
-                .replacen("{}", &e.to_string(), 1));
+            return Err(tr!(
+                "failed-to-run-program",
+                program = &label,
+                error = e.to_string()
+            ));
         }
     };
     lease.spawned(child.id());

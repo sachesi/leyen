@@ -11,8 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::catalog::get_dep_profile;
-use crate::i18n::gettext;
 use crate::paths::get_data_dir;
+use crate::tr;
 
 /// Current per-prefix `state.toml` schema version. Bump when a change to
 /// `PrefixDependencyState` needs the reader/writer split below to distinguish
@@ -68,16 +68,10 @@ impl InstalledDependency {
 
     pub fn removal_detail(&self) -> String {
         match (self.has_removable_changes(), self.touched_existing_files) {
-            (true, true) => gettext(
-                "This will remove Leyen-tracked files and overrides from the prefix. Some existing prefix files were changed during installation and may remain.",
-            ),
-            (true, false) => {
-                gettext("This will remove Leyen-tracked files and overrides from the prefix.")
-            }
-            (false, true) => gettext(
-                "Leyen can remove this dependency from tracking, but it cannot undo registry changes. This component is integrated into the Wine prefix.",
-            ),
-            (false, false) => gettext("This removes the dependency from Leyen's tracking."),
+            (true, true) => tr!("dep-remove-tracked-and-existing"),
+            (true, false) => tr!("dep-remove-tracked"),
+            (false, true) => tr!("dep-remove-integrated"),
+            (false, false) => tr!("dep-remove-tracking-only"),
         }
     }
 }

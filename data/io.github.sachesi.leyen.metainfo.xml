@@ -4,16 +4,34 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Leyen</name>
+  <name xml:lang="uk">Leyen</name>
+  <name xml:lang="ru">Leyen</name>
   <summary>Run Windows games with Proton</summary>
+  <summary xml:lang="uk">Запуск ігор для Windows через Proton</summary>
+  <summary xml:lang="ru">Запуск игр для Windows через Proton</summary>
   <description>
     <p>Leyen keeps a library of Windows games and runs them with Proton through umu-launcher, each in its own Wine prefix or in one shared with its group.</p>
+    <p xml:lang="uk">Leyen зберігає бібліотеку ігор для Windows і запускає їх через Proton за допомогою umu-launcher, кожну у власному префіксі Wine або в спільному для її групи.</p>
+    <p xml:lang="ru">Leyen хранит библиотеку игр для Windows и запускает их через Proton с помощью umu-launcher, каждую в собственном префиксе Wine или в общем для её группы.</p>
     <ul>
       <li>Games in groups, with the playtime and the last session of each</li>
+      <li xml:lang="uk">Ігри в групах, з ігровим часом і останнім сеансом кожної</li>
+      <li xml:lang="ru">Игры в группах, со временем в игре и последним сеансом каждой</li>
       <li>A Proton version, a prefix and launch arguments per game, or inherited from the group and the defaults</li>
+      <li xml:lang="uk">Версія Proton, префікс і аргументи запуску для кожної гри або успадковані від групи та типових параметрів</li>
+      <li xml:lang="ru">Версия Proton, префикс и аргументы запуска для каждой игры или унаследованные от группы и параметров по умолчанию</li>
       <li>MangoHud, Wayland, WoW64, NTSync and HDR switches</li>
+      <li xml:lang="uk">Перемикачі MangoHud, Wayland, WoW64, NTSync і HDR</li>
+      <li xml:lang="ru">Переключатели MangoHud, Wayland, WoW64, NTSync и HDR</li>
       <li>Every game sandboxed: it reaches its prefix, its own folder and nothing else of your files</li>
+      <li xml:lang="uk">Кожна гра в пісочниці: вона має доступ до свого префікса та власної теки — і нічого більше з ваших файлів</li>
+      <li xml:lang="ru">Каждая игра в песочнице: ей доступны свой префикс и собственная папка — и больше ничего из ваших файлов</li>
       <li>Winetricks components, the Wine configuration and the registry editor for any prefix</li>
+      <li xml:lang="uk">Компоненти winetricks, налаштування Wine і редактор реєстру для будь-якого префікса</li>
+      <li xml:lang="ru">Компоненты winetricks, настройка Wine и редактор реестра для любого префикса</li>
       <li>Menu entries that start a game from the desktop, and a command line to list, run and stop games</li>
+      <li xml:lang="uk">Пункти меню для запуску гри зі стільниці та командний рядок, щоб переглядати, запускати й зупиняти ігри</li>
+      <li xml:lang="ru">Пункты меню для запуска игры с рабочего стола и командная строка, чтобы просматривать, запускать и останавливать игры</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.sachesi.leyen.desktop</launchable>

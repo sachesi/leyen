@@ -48,6 +48,7 @@ empty-library-title = Игр пока нет
 empty-library-description = Добавьте игру или создайте группу, чтобы собрать свою библиотеку.
 no-results-title = Ничего не найдено
 no-results-library = Ни одна игра или группа не соответствует поиску.
+clear = Очистить
 clear-search = Очистить поиск
 section-groups = Группы
 section-games = Игры

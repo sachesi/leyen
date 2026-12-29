@@ -20,6 +20,87 @@ const ICON: f32 = 40.0;
 const ICON_RADIUS: f32 = 10.0;
 /// The search field's key, for Ctrl+F to give it the keyboard.
 pub const SEARCH: &str = "search";
+/// Maximum width of a floating search pill over scrolled content.
+const FLOATING_SEARCH_MAX_WIDTH: f32 = 420.0;
+
+/// Configuration for [`floating_search_pill`].
+pub struct FloatingSearch<'a> {
+    pub text: &'a str,
+    pub placeholder: String,
+    pub field_key: &'static str,
+    pub pill_key: &'static str,
+    pub autofocus: bool,
+    pub enabled: bool,
+    pub on_escape: Option<Message>,
+}
+
+/// A search field built directly on a floating `Tier::Bar` glass pill (falling
+/// back to a solid rimmed bar when App Glass is off), centered up to 420 px
+/// wide over full-bleed scrolling page content.
+pub fn floating_search_pill(
+    spec: FloatingSearch<'_>,
+    on_input: impl Fn(String) -> Message + 'static,
+) -> View<Message> {
+    let clear_size = meridian_toolkit::density_metrics().small_button;
+    let has_text = spec.enabled && !spec.text.is_empty();
+    let clear = has_text.then(|| {
+        icon_button("edit-clear-symbolic", tr!("clear"))
+            .on_toolbar()
+            .focusable(false)
+            .on_press(on_input(String::new()))
+            .fade_scaled(Spring::QUICK, 0.75)
+            .align(Align::End, Align::Center)
+            .key("clear")
+    });
+    let field_right = if has_text { clear_size + 6.0 } else { 9.0 };
+    let mut input = entry(spec.text)
+        .placeholder(spec.placeholder)
+        .role(Role::SearchInput)
+        .on_input(on_input)
+        .expand_width()
+        .align(Align::Fill, Align::Center)
+        .margin(Insets {
+            left: 22.0,
+            right: field_right,
+            ..Insets::default()
+        })
+        .key(spec.field_key);
+    if spec.autofocus {
+        input = input.autofocus();
+    }
+    if !spec.enabled {
+        input = input.enabled(false);
+    }
+    let content = overlay![
+        icon("system-search-symbolic", 16.0)
+            .opacity(meridian_toolkit::style::DIM)
+            .align(Align::Start, Align::Center),
+        input,
+        ..clear,
+    ];
+    let mut bar = pill(
+        content,
+        Insets {
+            left: 12.0,
+            ..Insets::all(3.0)
+        },
+    )
+    .expand_width()
+    .clamp(FLOATING_SEARCH_MAX_WIDTH, FLOATING_SEARCH_MAX_WIDTH)
+    .align(Align::Fill, Align::Center)
+    .focus_within()
+    .input_region()
+    .key(spec.pill_key);
+    if let Some(escape) = spec.on_escape {
+        bar = bar.shortcut("Escape", escape);
+    }
+    if !spec.enabled {
+        bar = bar.enabled(false);
+    }
+    // Full-width wrapper lets `Page::bottom_bar` expand across the page while
+    // `clamp` centers the pill up to 420 px and shrinks cleanly on narrow widths.
+    overlay![bar].expand_width().into()
+}
 
 /// Running games by the id of the game.
 pub type Running = HashMap<String, RunningGameSnapshot>;
@@ -363,8 +444,8 @@ pub fn runtime_banner(umu_ready: bool, winetricks_ready: bool) -> Option<View<Me
     )
 }
 
-/// The library's page: optional collapsible search bar, then grouped sections,
-/// or an empty state.
+/// The library's page: grouped sections (or a centered empty state), optional
+/// pinned runtime banner, and a collapsible floating bottom search pill.
 pub fn library_page(
     shelf: &Shelf,
     loaded: bool,
@@ -373,31 +454,32 @@ pub fn library_page(
     running: &Running,
     banner: Option<View<Message>>,
 ) -> Page<Message> {
-    let mut parts: Vec<View<Message>> = Vec::new();
-    if !loaded {
-        parts.push(column(Vec::<View<Message>>::new()).into());
+    let page = if !loaded {
+        Page::new(column(Vec::<View<Message>>::new())).under_toolbar()
     } else if shelf.items.is_empty() {
-        parts.push(
+        Page::new(
             empty_state("input-gaming-symbolic", tr!("empty-library-title"))
                 .description(tr!("empty-library-description"))
-                .action(tr!("add-game"), Message::AddGame)
-                .into(),
-        );
+                .action(tr!("add-game"), Message::AddGame),
+        )
+        .under_toolbar()
     } else if !search.trim().is_empty() {
         let matches = shelf.search_games(search, running);
         if matches.is_empty() {
-            parts.push(
+            Page::new(
                 empty_state("edit-find-symbolic", tr!("no-results-title"))
                     .description(tr!("no-results-library"))
-                    .action(tr!("clear-search"), Message::ClearSearch)
-                    .into(),
-            );
+                    .action(tr!("clear-search"), Message::ClearSearch),
+            )
+            .under_toolbar()
         } else {
             let rows: Vec<View<Message>> = matches
                 .into_iter()
                 .map(|(game, group_title)| game_row(shelf, game, group_title, running))
                 .collect();
-            parts.push(card_list(rows).animated().key("search-results").into());
+            Page::scrolled(sections([View::from(
+                card_list(rows).animated().key("search-results"),
+            )]))
         }
     } else {
         let running_games = shelf.running_games(running);
@@ -408,6 +490,7 @@ pub fn library_page(
             + usize::from(!idle_games.is_empty())
             > 1;
 
+        let mut parts: Vec<View<Message>> = Vec::new();
         if !running_games.is_empty() {
             let rows: Vec<View<Message>> = running_games
                 .into_iter()
@@ -450,22 +533,31 @@ pub fn library_page(
             };
             parts.push(block);
         }
-    }
-
-    let pinned_search = search_bar(
-        search_open && !shelf.items.is_empty(),
-        search_entry(search, tr!("search-games-placeholder"), Message::Search)
-            .autofocus()
-            .key(SEARCH),
-    );
-    let pinned: View<Message> = match banner {
-        Some(banner) => col![banner, pinned_search].into(),
-        None => pinned_search,
+        Page::scrolled(sections(parts))
     };
-    let page = Page::scrolled(sections(parts)).pinned(pinned);
+
+    let bottom_search = (search_open && !shelf.items.is_empty()).then(|| {
+        floating_search_pill(
+            FloatingSearch {
+                text: search,
+                placeholder: tr!("search-games-placeholder"),
+                field_key: SEARCH,
+                pill_key: "library-search-pill",
+                autofocus: true,
+                enabled: true,
+                on_escape: None,
+            },
+            Message::Search,
+        )
+    });
+    let page = page
+        .key("library")
+        .when_some(banner, Page::pinned)
+        .when_some(bottom_search, Page::bottom_bar);
     let page = if !shelf.items.is_empty() {
         page.action(
             icon_button("system-search-symbolic", tr!("search-games"))
+                .active(search_open)
                 .on_press(Message::ToggleSearch),
         )
     } else {
@@ -475,7 +567,7 @@ pub fn library_page(
         .action(icon_button("list-add-symbolic", tr!("add-game")).on_press(Message::AddGame))
 }
 
-/// The page of an open group: its games, or an empty state.
+/// The page of an open group: its games, or a centered empty state.
 pub fn group_page(shelf: &Shelf, group: &GameGroup, running: &Running) -> Page<Message> {
     let games = group_order(group, running);
     let count = u32::try_from(games.len()).unwrap_or(u32::MAX);
@@ -484,22 +576,24 @@ pub fn group_page(shelf: &Shelf, group: &GameGroup, running: &Running) -> Page<M
     } else {
         tr!("games-count", count = count)
     };
-    let shown: View<Message> = if games.is_empty() {
-        empty_state("folder-symbolic", tr!("empty-group-title"))
-            .description(tr!("empty-group-description"))
-            .action(tr!("add-game"), Message::AddGame)
-            .into()
-    } else {
-        card_list(
-            games
-                .into_iter()
-                .map(|game| game_row(shelf, game, None, running))
-                .collect::<Vec<_>>(),
+    let page = if games.is_empty() {
+        Page::new(
+            empty_state("folder-symbolic", tr!("empty-group-title"))
+                .description(tr!("empty-group-description"))
+                .action(tr!("add-game"), Message::AddGame),
         )
-        .animated()
-        .into()
+    } else {
+        Page::scrolled(sections([View::from(
+            card_list(
+                games
+                    .into_iter()
+                    .map(|game| game_row(shelf, game, None, running))
+                    .collect::<Vec<_>>(),
+            )
+            .animated(),
+        )]))
     };
-    Page::scrolled(sections([shown]))
+    page.key(("group", group.id.clone()))
         .title(group.title.clone())
         .subtitle(subtitle)
         .action(

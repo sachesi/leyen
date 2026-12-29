@@ -653,3 +653,52 @@ fn file_picker_and_extra_folders_update_game_form_and_preferences() {
         }])
     );
 }
+
+#[test]
+fn dependencies_floating_search_filters_clears_and_escapes_before_going_back() {
+    let mut window = AppDriver::with_size(
+        MAIN_WINDOW_SIZE.0 as f32,
+        MAIN_WINDOW_SIZE.1 as f32,
+        Leyen::idle,
+    );
+    window.send(Message::Loaded(Ok(shelf()), Vec::new()));
+    window.send(Message::Opened(Ok(Box::new(Screen::Dependencies(
+        Box::new(Dependencies::empty_for_test("/prefixes/default")),
+    )))));
+    assert!(window.shows("Manage Dependencies"));
+    assert!(window.shows("Search dependencies…"));
+
+    // Filtering narrows the list, and unmatched queries expose Clear Search.
+    window.type_into("Search dependencies…", "zzzz-no-such-dep");
+    assert!(window.shows("No Results"));
+    assert!(window.shows("Clear Search"));
+    window.press("Clear Search");
+    assert!(!window.shows("No Results"));
+
+    // Escape clears a non-empty query first, then pops Back when already empty.
+    window.type_into("Search dependencies…", "vcredist2022");
+    window.shortcut("Escape");
+    assert_eq!(window.with(|app| app.screens.len()), 1);
+    assert!(window.with(|app| {
+        matches!(
+            app.screens.last(),
+            Some(Screen::Dependencies(deps)) if !deps.has_search()
+        )
+    }));
+    window.shortcut("Escape");
+    assert!(window.with(|app| app.screens.is_empty()));
+}
+
+#[test]
+fn typing_across_results_and_empty_state_keeps_floating_search_text_intact() {
+    let mut window = window(Vec::new());
+    window.press("Search Games");
+    for expected in ["a", "al", "alz", "alzz"] {
+        window.type_into("Search games…", expected);
+        assert_eq!(window.value_of("Search games…").as_deref(), Some(expected));
+    }
+    assert!(window.shows("No Results"));
+    window.press("Clear");
+    assert_eq!(window.value_of("Search games…").as_deref(), Some(""));
+    assert!(window.shows("Alpha"));
+}

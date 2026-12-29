@@ -641,7 +641,11 @@ impl GameForm {
             .suggested()
             .enabled(self.can_submit())
             .on_press(Message::Save);
-        let page = Page::scrolled(sections(parts)).title(title);
+        let page_key = self
+            .original
+            .as_ref()
+            .map_or_else(|| "game-add".to_string(), |g| format!("game-{}", g.id));
+        let page = Page::scrolled(sections(parts)).key(page_key).title(title);
         let page = match subtitle {
             Some(subtitle) => page.subtitle(subtitle),
             None => page,

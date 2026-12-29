@@ -48,6 +48,7 @@ empty-library-title = No Games Yet
 empty-library-description = Add a game or create a group to build your library.
 no-results-title = No Results
 no-results-library = No game or group matches the search.
+clear = Clear
 clear-search = Clear Search
 section-groups = Groups
 section-games = Games

@@ -18,6 +18,13 @@ use meridian_toolkit::prelude::*;
 use crate::app::Message;
 use crate::daemon::{self, DaemonEvent, off_loop};
 use crate::error::{DaemonError, WindowError};
+use crate::library::{FloatingSearch, floating_search_pill};
+
+/// Search input key for Ctrl+F focus on the Dependencies page.
+pub const SEARCH: &str = "deps-search";
+/// Bottom scroll clearance for the floating search pill inside the Preferences
+/// subpage (34 px pill + 12 px bottom inset + 12 px gap).
+const SUBPAGE_SEARCH_CLEARANCE: f32 = 58.0;
 
 /// Backstop for a job whose daemon dies without ever sending `DepFinished`,
 /// `DaemonRestarted`, or `Error`: without this the row would spin forever.
@@ -400,6 +407,11 @@ impl Dependencies {
         row.key(profile.id).into()
     }
 
+    #[cfg(test)]
+    pub fn has_search(&self) -> bool {
+        !self.search.is_empty()
+    }
+
     pub fn subtitle(&self) -> String {
         if self.installed.count == 0 {
             tr!("no-components-installed")
@@ -409,18 +421,24 @@ impl Dependencies {
         }
     }
 
-    fn search_field(&self) -> SearchEntry<Message> {
-        search_entry(
-            &self.search,
-            tr!("search-dependencies-placeholder"),
+    fn search_pill(&self, pill_key: &'static str) -> View<Message> {
+        let on_escape = (!self.search.is_empty() && self.job.is_none())
+            .then(|| Message::Dep(Dep::Search(String::new())));
+        floating_search_pill(
+            FloatingSearch {
+                text: &self.search,
+                placeholder: tr!("search-dependencies-placeholder"),
+                field_key: SEARCH,
+                pill_key,
+                autofocus: false,
+                enabled: self.job.is_none(),
+                on_escape,
+            },
             |text| Message::Dep(Dep::Search(text)),
         )
-        .enabled(self.job.is_none())
     }
 
-    /// The scrollable body of the dependency list, shared by the pushed page
-    /// and the Preferences subpage.
-    fn sections_view(&self, include_search: bool) -> Sections<Message> {
+    fn grouped_rows(&self) -> Vec<(String, Vec<View<Message>>)> {
         let query = self.search.trim().to_lowercase();
         let matches = |profile: &DepProfile| {
             query.is_empty()
@@ -455,35 +473,68 @@ impl Dependencies {
                 None => groups.push((profile.category.to_string(), vec![self.row(profile)])),
             }
         }
-        let mut parts: Vec<View<Message>> = Vec::new();
-        if include_search {
-            parts.push(self.search_field().into());
+        groups
+    }
+
+    fn no_results_state(&self) -> EmptyState<Message> {
+        let state = empty_state("edit-find-symbolic", tr!("no-results-title"))
+            .description(tr!("no-results-dependencies"));
+        if self.search.trim().is_empty() || self.job.is_some() {
+            state
+        } else {
+            state.action(
+                tr!("clear-search"),
+                Message::Dep(Dep::Search(String::new())),
+            )
         }
-        if groups.is_empty() {
-            parts.push(
-                empty_state("edit-find-symbolic", tr!("no-results-title"))
-                    .description(tr!("no-results-dependencies"))
-                    .into(),
-            );
-        }
-        parts.extend(groups.into_iter().map(|(title, rows)| {
-            section(title.clone())
-                .content(card_list(rows).animated())
-                .key(title)
-                .into()
-        }));
+    }
+
+    fn sections_from(groups: Vec<(String, Vec<View<Message>>)>) -> Sections<Message> {
+        let parts: Vec<View<Message>> = groups
+            .into_iter()
+            .map(|(title, rows)| {
+                section(title.clone())
+                    .content(card_list(rows).animated())
+                    .key(title)
+                    .into()
+            })
+            .collect();
         sections(parts)
     }
 
-    /// Body for [`SettingsDialog::subpage`], with top breathing room below the
-    /// subpage header.
+    /// Body for [`SettingsDialog::subpage`]: inner scroll with full-bleed
+    /// content flowing behind a floating bottom search pill.
     pub fn subpage_content(&self) -> View<Message> {
-        self.sections_view(true)
+        let groups = self.grouped_rows();
+        let body: View<Message> = if groups.is_empty() {
+            self.no_results_state()
+                .margin(Insets {
+                    bottom: SUBPAGE_SEARCH_CLEARANCE,
+                    ..Insets::default()
+                })
+                .into()
+        } else {
+            scroll(
+                Axis::Down,
+                Self::sections_from(groups).margin(Insets {
+                    top: 8.0,
+                    ..Insets::default()
+                }),
+            )
+            .scroll_insets(0.0, SUBPAGE_SEARCH_CLEARANCE)
+            .expand()
+            .into()
+        };
+        let search = self
+            .search_pill("deps-subpage-search-pill")
             .margin(Insets {
-                top: 8.0,
+                right: 16.0,
+                bottom: 12.0,
+                left: 16.0,
                 ..Insets::default()
             })
-            .into()
+            .align(Align::Fill, Align::End);
+        overlay![body, search].expand().into()
     }
 
     pub fn confirm_alert(&self) -> Option<View<Message>> {
@@ -504,8 +555,14 @@ impl Dependencies {
     }
 
     pub fn page(&self) -> Page<Message> {
-        Page::scrolled(self.sections_view(false))
-            .pinned(search_bar(true, self.search_field()))
+        let groups = self.grouped_rows();
+        let page = if groups.is_empty() {
+            Page::new(self.no_results_state()).under_toolbar()
+        } else {
+            Page::scrolled(Self::sections_from(groups))
+        };
+        page.key("dependencies")
+            .bottom_bar(self.search_pill("deps-search-pill"))
             .title(tr!("manage-dependencies"))
             .subtitle(self.subtitle())
     }

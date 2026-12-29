@@ -260,25 +260,16 @@ pub struct LogsView {
 
 impl LogsView {
     pub fn body(&self, cx: &Context) -> Body<Message> {
-        let filter = card_list([combo_row(
-            tr!("section-game"),
-            &self.labels,
-            self.selected,
-            |at| Message::Log(Log::Filter(at)),
-        )])
-        .margin(Insets {
-            top: 4.0,
-            right: 16.0,
-            bottom: 8.0,
-            left: 16.0,
-        });
+        let filter = dropdown(&self.labels, self.selected, |at| {
+            Message::Log(Log::Filter(at))
+        })
+        .accessible_name(tr!("section-game"))
+        .max_width(220.0);
         let page = if self.lines.is_empty() {
-            Page::scrolled(
+            Page::new(
                 empty_state("utilities-terminal-symbolic", tr!("no-logs-title"))
-                    .description(tr!("no-logs-description"))
-                    .margin(Insets::all(16.0)),
+                    .description(tr!("no-logs-description")),
             )
-            .pinned(filter)
         } else {
             let lines = Rc::clone(&self.lines);
             let count = lines.len();
@@ -304,12 +295,11 @@ impl LogsView {
             let toolbar_h = meridian_toolkit::toolbar_height(cx.style().corner_scale);
             let scroller = scroll(Axis::Down, list)
                 .scroll_insets(toolbar_h, cx.bottom_clearance())
-                .pinned_header(filter)
                 .on_scrolled_bounds(|bounds| Message::Log(Log::Scrolled(bounds)))
                 .expand();
             Page::new(scroller).under_toolbar()
         };
-        let page = page.title(tr!("logs"));
+        let page = page.title(tr!("logs")).leading(filter);
         let page = if !self.follow && !self.lines.is_empty() {
             page.action(
                 icon_button("go-down-symbolic", tr!("follow-latest"))

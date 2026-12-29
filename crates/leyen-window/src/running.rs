@@ -61,7 +61,7 @@ pub fn body(shelf: &Shelf, running: &Running, programs: &[PrefixProgram]) -> Bod
                 .ellipsize()
                 .prefix(
                     overlay![
-                        icon("system-run-symbolic", 20.0)
+                        icon("application-x-executable-symbolic", 20.0)
                             .opacity(meridian_toolkit::style::DIM)
                             .align(Align::Center, Align::Center)
                     ]

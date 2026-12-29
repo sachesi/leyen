@@ -90,7 +90,9 @@ impl App for Leyen {
                 }
             }
             Message::FocusSearch => {
-                if !self.shelf.items.is_empty()
+                if matches!(self.screens.last(), Some(Screen::Dependencies(_))) {
+                    self.sender.focus(crate::dependencies::SEARCH);
+                } else if !self.shelf.items.is_empty()
                     && self
                         .screens
                         .iter()
@@ -493,6 +495,8 @@ impl App for Leyen {
             .over(asked);
         if self.on_form() {
             body = body.shortcut("<Control>s", Message::Save);
+        } else if matches!(self.screens.last(), Some(Screen::Dependencies(_))) {
+            body = body.shortcut("<Control>f", Message::FocusSearch);
         } else if self.on_library_or_group() {
             if !self.shelf.items.is_empty() {
                 body = body.shortcut("<Control>f", Message::FocusSearch);

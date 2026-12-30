@@ -1,6 +1,7 @@
+use std::future::Future;
 use std::sync::atomic::Ordering;
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use leyen_ipc::LeyenProxy;
 use leyen_model::tr;
 
@@ -10,152 +11,110 @@ pub(super) fn spawn_signal_forwarders(
     proxy: &LeyenProxy<'static>,
     evt_tx: async_channel::Sender<DaemonEvent>,
 ) {
-    // SessionsChanged
-    {
-        let proxy = proxy.clone();
-        let tx = evt_tx.clone();
-        tokio::spawn(async move {
-            let Some(mut stream) = subscribed(
-                "SessionsChanged",
-                proxy.receive_sessions_changed().await,
-                &tx,
-            )
-            .await
-            else {
-                return;
-            };
-            while let Some(sig) = stream.next().await {
-                if let Ok(args) = sig.args() {
-                    let _ = tx.send(DaemonEvent::SessionsChanged(args.sessions)).await;
-                }
+    forward_signal(
+        proxy,
+        &evt_tx,
+        "SessionsChanged",
+        |proxy| async move { proxy.receive_sessions_changed().await },
+        |sig| {
+            sig.args()
+                .ok()
+                .map(|a| DaemonEvent::SessionsChanged(a.sessions))
+        },
+    );
+    forward_signal(
+        proxy,
+        &evt_tx,
+        "LogsAppended",
+        |proxy| async move { proxy.receive_logs_appended().await },
+        |sig| sig.args().ok().map(|_| DaemonEvent::LogsAppended),
+    );
+    forward_signal(
+        proxy,
+        &evt_tx,
+        "DepProgress",
+        |proxy| async move { proxy.receive_dep_progress().await },
+        |sig| {
+            sig.args().ok().map(|a| DaemonEvent::DepProgress {
+                job_id: a.job_id.to_string(),
+                msg: a.msg.to_string(),
+            })
+        },
+    );
+    forward_signal(
+        proxy,
+        &evt_tx,
+        "DepFinished",
+        |proxy| async move { proxy.receive_dep_finished().await },
+        |sig| {
+            sig.args().ok().map(|a| DaemonEvent::DepFinished {
+                job_id: a.job_id.to_string(),
+                success: a.success,
+                message: a.message.to_string(),
+            })
+        },
+    );
+    forward_signal(
+        proxy,
+        &evt_tx,
+        "RuntimeStatus",
+        |proxy| async move { proxy.receive_runtime_status().await },
+        |sig| {
+            sig.args().ok().map(|a| DaemonEvent::RuntimeStatus {
+                umu_ready: a.umu_ready,
+                winetricks_ready: a.winetricks_ready,
+            })
+        },
+    );
+    forward_signal(
+        proxy,
+        &evt_tx,
+        "PrefixProgramsChanged",
+        |proxy| async move { proxy.receive_prefix_programs_changed().await },
+        |sig| {
+            sig.args()
+                .ok()
+                .map(|a| DaemonEvent::PrefixProgramsChanged(a.programs))
+        },
+    );
+    forward_signal(
+        proxy,
+        &evt_tx,
+        "LibraryChanged",
+        |proxy| async move { proxy.receive_library_changed().await },
+        |sig| {
+            if let Ok(args) = sig.args() {
+                LIBRARY_VERSION.store(args.version, Ordering::SeqCst);
             }
-        });
-    }
-    // LogsAppended
-    {
-        let proxy = proxy.clone();
-        let tx = evt_tx.clone();
-        tokio::spawn(async move {
-            let Some(mut stream) =
-                subscribed("LogsAppended", proxy.receive_logs_appended().await, &tx).await
-            else {
-                return;
-            };
-            while let Some(sig) = stream.next().await {
-                if sig.args().is_ok() {
-                    let _ = tx.send(DaemonEvent::LogsAppended).await;
-                }
+            Some(DaemonEvent::LibraryChanged)
+        },
+    );
+}
+
+fn forward_signal<Fut, S, F>(
+    proxy: &LeyenProxy<'static>,
+    evt_tx: &async_channel::Sender<DaemonEvent>,
+    signal: &'static str,
+    subscribe: impl FnOnce(LeyenProxy<'static>) -> Fut + Send + 'static,
+    mut map: F,
+) where
+    Fut: Future<Output = zbus::Result<S>> + Send + 'static,
+    S: Stream + Unpin + Send + 'static,
+    S::Item: Send,
+    F: FnMut(S::Item) -> Option<DaemonEvent> + Send + 'static,
+{
+    let proxy = proxy.clone();
+    let tx = evt_tx.clone();
+    tokio::spawn(async move {
+        let Some(mut stream) = subscribed(signal, subscribe(proxy).await, &tx).await else {
+            return;
+        };
+        while let Some(sig) = stream.next().await {
+            if let Some(event) = map(sig) {
+                let _ = tx.send(event).await;
             }
-        });
-    }
-    // DepProgress
-    {
-        let proxy = proxy.clone();
-        let tx = evt_tx.clone();
-        tokio::spawn(async move {
-            let Some(mut stream) =
-                subscribed("DepProgress", proxy.receive_dep_progress().await, &tx).await
-            else {
-                return;
-            };
-            while let Some(sig) = stream.next().await {
-                if let Ok(a) = sig.args() {
-                    let _ = tx
-                        .send(DaemonEvent::DepProgress {
-                            job_id: a.job_id.to_string(),
-                            msg: a.msg.to_string(),
-                        })
-                        .await;
-                }
-            }
-        });
-    }
-    // DepFinished
-    {
-        let proxy = proxy.clone();
-        let tx = evt_tx.clone();
-        tokio::spawn(async move {
-            let Some(mut stream) =
-                subscribed("DepFinished", proxy.receive_dep_finished().await, &tx).await
-            else {
-                return;
-            };
-            while let Some(sig) = stream.next().await {
-                if let Ok(a) = sig.args() {
-                    let _ = tx
-                        .send(DaemonEvent::DepFinished {
-                            job_id: a.job_id.to_string(),
-                            success: a.success,
-                            message: a.message.to_string(),
-                        })
-                        .await;
-                }
-            }
-        });
-    }
-    // RuntimeStatus
-    {
-        let proxy = proxy.clone();
-        let tx = evt_tx.clone();
-        tokio::spawn(async move {
-            let Some(mut stream) =
-                subscribed("RuntimeStatus", proxy.receive_runtime_status().await, &tx).await
-            else {
-                return;
-            };
-            while let Some(sig) = stream.next().await {
-                if let Ok(a) = sig.args() {
-                    let _ = tx
-                        .send(DaemonEvent::RuntimeStatus {
-                            umu_ready: a.umu_ready,
-                            winetricks_ready: a.winetricks_ready,
-                        })
-                        .await;
-                }
-            }
-        });
-    }
-    // PrefixProgramsChanged
-    {
-        let proxy = proxy.clone();
-        let tx = evt_tx.clone();
-        tokio::spawn(async move {
-            let Some(mut stream) = subscribed(
-                "PrefixProgramsChanged",
-                proxy.receive_prefix_programs_changed().await,
-                &tx,
-            )
-            .await
-            else {
-                return;
-            };
-            while let Some(sig) = stream.next().await {
-                if let Ok(args) = sig.args() {
-                    let _ = tx
-                        .send(DaemonEvent::PrefixProgramsChanged(args.programs))
-                        .await;
-                }
-            }
-        });
-    }
-    // LibraryChanged
-    {
-        let proxy = proxy.clone();
-        let tx = evt_tx.clone();
-        tokio::spawn(async move {
-            let Some(mut stream) =
-                subscribed("LibraryChanged", proxy.receive_library_changed().await, &tx).await
-            else {
-                return;
-            };
-            while let Some(sig) = stream.next().await {
-                if let Ok(args) = sig.args() {
-                    LIBRARY_VERSION.store(args.version, Ordering::SeqCst);
-                }
-                let _ = tx.send(DaemonEvent::LibraryChanged).await;
-            }
-        });
-    }
+        }
+    });
 }
 
 /// Unwraps a signal subscription, reporting a failure instead of silently

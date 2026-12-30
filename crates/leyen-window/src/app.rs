@@ -364,7 +364,7 @@ impl Leyen {
         }
     }
 
-    fn handle_work(&mut self, work: Work) {
+    pub(super) fn dispatch_dep_work(&mut self, work: Work) {
         match work {
             Work::Toast(text) => self.toast(text),
             Work::Start {
@@ -401,7 +401,7 @@ impl Leyen {
         let dep_changed = match self.dependencies_mut().map(|page| page.heard(&event)) {
             Some((changed, work)) => {
                 if let Some(work) = work {
-                    self.handle_work(work);
+                    self.dispatch_dep_work(work);
                 }
                 changed
             }

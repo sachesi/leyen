@@ -4,7 +4,7 @@ Ctrl+? shows this list inside the application.
 
 | Keys | |
 |---|---|
-| Ctrl+F | Search the library |
+| Ctrl+F | Toggle library search |
 | Escape | Clear search, or go back from a page |
 | Alt+← | Go back from a page |
 | Ctrl+N | Add a game |

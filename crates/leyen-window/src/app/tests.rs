@@ -75,6 +75,17 @@ fn search_opens_on_demand_finds_grouped_games_and_clears() {
     window.press("Clear Search");
     assert!(!window.shows("Search games…"));
     assert!(window.shows("Alpha"));
+
+    // Ctrl+F toggles the Library search pill open and closed.
+    window.send(Message::FocusSearch);
+    assert!(window.shows("Search games…"));
+    window.send(Message::Search("half".to_string()));
+    assert!(window.shows("Half-Life"));
+    assert!(!window.shows("Alpha"));
+    window.send(Message::FocusSearch);
+    assert!(!window.shows("Search games…"));
+    assert!(window.shows("Alpha"));
+    assert!(window.with(|app| !app.search_open && app.search.is_empty()));
 }
 
 #[test]

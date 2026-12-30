@@ -108,6 +108,17 @@ fn search_disabled_on_empty_library_and_activations_work() {
     assert!(loaded.with(|app| app.search_open));
     assert!(find_item(&loaded, "Library", "Clear Search").enabled);
 
+    // Activating Search Games from the menu again closes and clears search.
+    loaded.send(Message::Search("alpha".to_string()));
+    let search_again = find_item(&loaded, "Library", "Search Games");
+    assert!(loaded.activate_global_menu_item(search_again.id));
+    assert!(loaded.with(|app| !app.search_open && app.search.is_empty()));
+    assert!(!find_item(&loaded, "Library", "Clear Search").enabled);
+
+    // Re-open search and clear via Clear Search as well.
+    let reopen = find_item(&loaded, "Library", "Search Games");
+    assert!(loaded.activate_global_menu_item(reopen.id));
+    assert!(loaded.with(|app| app.search_open));
     let clear = find_item(&loaded, "Library", "Clear Search");
     assert!(loaded.activate_global_menu_item(clear.id));
     assert!(loaded.with(|app| !app.search_open));

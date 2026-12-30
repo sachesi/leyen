@@ -72,6 +72,8 @@ impl Leyen {
     fn on_focus_search(&mut self) {
         if matches!(self.screens.last(), Some(Screen::Dependencies(_))) {
             self.sender.focus(crate::dependencies::SEARCH);
+        } else if self.screens.is_empty() {
+            self.on_toggle_search();
         } else if !self.shelf.items.is_empty()
             && self
                 .screens

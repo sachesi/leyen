@@ -70,16 +70,17 @@ fn library_menu(app: &Leyen) -> TopMenu<Message> {
     };
 
     let can_search = !app.shelf.items.is_empty() && app.on_library_or_group();
-    let can_clear = app.screens.is_empty() && app.search_open;
+    let search_active = app.screens.is_empty() && app.search_open;
     let search = vec![
         MenuItem::new(tr!("search-games"), Message::FocusSearch)
+            .checked(search_active)
             .shortcut("<Control>f")
             .mnemonic('F')
             .enabled(can_search),
         MenuItem::new(tr!("clear-search"), Message::ClearSearch)
             .shortcut("Escape")
             .mnemonic('C')
-            .enabled(can_clear),
+            .enabled(search_active),
     ];
 
     TopMenu::new(tr!("section-library"), [primary, search]).mnemonic('L')

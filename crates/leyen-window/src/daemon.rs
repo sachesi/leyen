@@ -252,7 +252,7 @@ async fn bridge_main(
     dispatch_commands(cmd_rx, MAX_CONCURRENT_COMMANDS, move |cmd| {
         let proxy = proxy.clone();
         let evt_tx = evt_tx.clone();
-        async move { handle_command(&proxy, &evt_tx, cmd).await }
+        async move { execute_command(&proxy, &evt_tx, cmd).await }
     })
     .await;
 }
@@ -352,7 +352,7 @@ fn spawn_restart_watch(
     });
 }
 
-async fn handle_command(
+async fn execute_command(
     proxy: &LeyenProxy<'_>,
     evt_tx: &async_channel::Sender<DaemonEvent>,
     cmd: DaemonCommand,
@@ -538,8 +538,6 @@ async fn call<T: Send + 'static>(make: impl FnOnce(Reply<T>) -> DaemonCommand) -
         .await
         .flatten()
 }
-
-// ── Loop-side API ───────────────────────────────────────────────────────────
 
 /// Reads `games.toml` directly (read-only) off the loop.
 pub async fn load_library() -> Result<Vec<LibraryItem>, DaemonError> {

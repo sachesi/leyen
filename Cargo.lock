@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "leyen"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "leyen-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "leyen-ipc"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "serde",
  "zbus 6.11.1",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "leyen-model"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "directories",
  "fastrand",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "leyen-window"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-channel",
  "directories",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "leyend"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "leyen-core",

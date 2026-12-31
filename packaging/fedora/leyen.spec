@@ -37,6 +37,8 @@ Requires:       curl
 Requires:       tar
 # Their switches appear once the tools are installed.
 Recommends:     mangohud
+# Decodes custom and extracted game and group icons in a sandboxed helper process.
+Recommends:     meridian-picture-loader
 
 %description
 Leyen keeps a library of Windows games and runs them with Proton through

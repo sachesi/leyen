@@ -16,7 +16,10 @@ install is refused. Every game also runs in a sandbox, which needs `bwrap` and u
 user namespaces; where one cannot be built, the launch is refused instead of running
 unconfined. `curl` and `tar` fetch umu-launcher
 and winetricks the first time they are needed, unless `umu-run` and `winetricks` are
-already in `PATH`. MangoHud is optional: its switch appears once `mangohud` is installed.
+already in `PATH`. `meridian-picture-loader` (in `PATH` or `/usr/libexec`, installable from
+packages or `cargo install meridian-picture-loader`) decodes custom and extracted game and
+group icons in a sandboxed helper process. MangoHud is optional: its switch appears once
+`mangohud` is installed.
 
 ## Packages
 

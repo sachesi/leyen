@@ -25,9 +25,9 @@ leyen-core = { path = "crates/leyen-core" }
 leyen-ipc = { path = "crates/leyen-ipc" }
 
 # GUI
-meridian-toolkit = "0.11.2"
-meridian-loop = "0.11.2"
-meridian-i18n = "0.11.2"
+meridian-toolkit = "0.12.0"
+meridian-loop = "0.12.0"
+meridian-i18n = "0.12.0"
 
 # Serialization / config
 serde = { version = "1.0", features = ["derive"] }
